@@ -1,0 +1,34 @@
+#!/bin/sh
+# RH3 has one uplink. Keep lease and resolver state in RAM.
+export PATH=/bin
+umask 077
+set -efu
+[ "$interface" = wlan0 ] || exit 1
+case "$1" in
+    deconfig)
+        busybox ip -4 addr flush dev wlan0
+        if [ -L /etc/resolv.conf ] && [ "$(busybox readlink /etc/resolv.conf)" = /run/wifi/resolv ]; then
+            busybox rm /etc/resolv.conf
+        fi
+        busybox rm -f /run/wifi/resolv
+        ;;
+    bound|renew)
+        case "$ip/${mask:-}" in *[!0-9./]*|*/) exit 1;; esac
+        # A new lease can assign a different IP. Do not leave an old
+        # listener address on wlan0 alongside the replacement.
+        previous=$(busybox ip -4 -o addr show dev wlan0 |
+            busybox awk '{split($4,a,"/");print a[1]}')
+        if [ -n "$previous" ] && [ "$previous" != "$ip" ]; then
+            busybox ip -4 addr flush dev wlan0
+        fi
+        busybox ip -4 addr replace "$ip/$mask" dev wlan0
+        set -- ${router:-}
+        case "${1:-}" in ''|*[!0-9.]*) ;; *) busybox ip route replace default via "$1" dev wlan0;; esac
+        : >/run/wifi/resolv
+        for server in ${dns:-}; do
+            case "$server" in *[!0-9.]*) continue;; esac
+            printf 'nameserver %s\n' "$server" >>/run/wifi/resolv
+        done
+        [ -e /etc/resolv.conf ] || ln -s /run/wifi/resolv /etc/resolv.conf
+        ;;
+esac

@@ -1,0 +1,17 @@
+#!/bin/sh
+export PATH=/bin
+umask 077
+echo 'DULLAHAN RH3 recovery preview | storage diagnostics only'
+echo 'Commands: check, layout, health, mounts, exit'
+while printf 'recovery> ' && IFS= read -r request; do
+    case "$request" in
+        check) /bin/check ;;
+        layout)
+            echo 'Disk sectors, logical block bytes. Then number, name, start, length in 512-byte sectors.'
+            /bin/layout 2>/dev/null || echo 'Incomplete layout' ;;
+        health) /run/hwd status ;;
+        mounts) cat /proc/mounts ;;
+        exit) exit 0 ;;
+        *) echo 'Unknown command' ;;
+    esac
+done

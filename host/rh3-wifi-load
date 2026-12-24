@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Restage the private RH3 lab bundle after a clean v0.2.1 reboot."""
+import argparse
+import base64
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import sys
+import time
+
+from serial_port import capture_until, configure_port, locate_port
+
+
+def send(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def expect(fd, pattern, seconds):
+    if not capture_until(fd, bytearray(), pattern, seconds):
+        sys.exit("USB check failed. Inspect the console before retrying.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("--port", default="1-9")
+    parser.add_argument("--check", action="store_true", help="Verify local bundle only")
+    args = parser.parse_args()
+    image = args.archive.read_bytes()
+    digest = hashlib.sha256(image).hexdigest()
+    if digest != (project / 'wifi/rh3-ram.sha256').read_text().strip():
+        sys.exit("Unexpected archive checksum")
+    print("Verified RH3 RAM bundle.")
+    if args.check:
+        return
+    port = locate_port(args.port)
+    if not port:
+        sys.exit("Expected RH3 USB console not found")
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        configure_port(fd)
+        send(fd, b'\r')
+        expect(fd, b'rh3# ', 3)
+        send(fd, b'[ ! -e /vendor ] && [ ! -e /run/wifi ] && [ ! -d /sys/module/wmt_drv ] && printf "CLEAN_%s\\n" RH3\r')
+        expect(fd, b'CLEAN_RH3', 3)
+        send(fd, b'stty -echo && (printf "RX_%s\\n" READY; while read -r x; do [ "$x" = END ] && break; echo "$x"; done | busybox base64 -d >/run/rh3.tgz); stty echo; busybox sha256sum /run/rh3.tgz\r')
+        expect(fd, b'RX_READY', 4)
+        print("Sending the bundle over USB. Keep the console free.", flush=True)
+        encoded = base64.b64encode(image)
+        try:
+            for i in range(0, len(encoded), 768):
+                send(fd, encoded[i:i+768] + b'\n')
+                time.sleep(.001)
+        finally:
+            send(fd, b'END\n')
+        expect(fd, digest.encode(), 15)
+        send(fd, b'busybox tar xzf /run/rh3.tgz -C /run && /run/rh3-start && printf "WIFI_%s\\n" READY\r')
+        expect(fd, b'WIFI_READY', 60)
+        print("Open dullahan usb and run wifi.")
+    finally:
+        os.close(fd)
+
+
+if __name__ == '__main__':
+    main()

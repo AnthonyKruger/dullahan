@@ -1,0 +1,152 @@
+#!/bin/sh
+# Single paired PC on the RH3 lab build. Launch only via trusted USB.
+set -eu
+umask 077
+export PATH=/bin
+d=/run/ssh-state
+b=/run/ssh-lab
+home=/home/operator
+fw() {
+    XTABLES_LIBDIR=/run/fw /run/net/ld-linux-aarch64.so.1 --library-path /run/net:/run/fw /run/fw/xtables-legacy-multi iptables "$@"
+}
+rule() {
+    fw "$1" RH3_WIFI -i wlan0 -s "$client/32" -d "$ip/32" -p tcp --dport 2222 -j ACCEPT
+}
+stop() {
+    if [ -s "$d/addresses" ]; then
+        read -r ip client <"$d/addresses"
+        if rule -C 2>/dev/null; then rule -D || echo "Firewall cleanup failed"; fi
+    fi
+    busybox rm -f "$home/.ssh/authorized_keys"
+    # The lab image has only our instance. Terminate authenticated children too.
+    for exe in /proc/[0-9]*/exe; do
+        if [ "$(busybox readlink "$exe" || :)" = "$b/sshd" ]; then
+            pid=${exe%/exe}
+            kill "${pid##*/}" 2>/dev/null || :
+        fi
+    done
+    if [ -f /lib/authority ]; then
+        busybox rm -f /etc/ssh-head
+        # Revoke detached operator jobs as well as SSH connections.
+        for status in /proc/[0-9]*/status; do
+            if busybox grep -Eq '^Uid:[[:space:]]+21001[[:space:]]' "$status" 2>/dev/null; then
+                pid=${status%/status}
+                kill -KILL "${pid##*/}" 2>/dev/null || :
+            fi
+        done
+    fi
+    busybox rm -f /run/operator-status "$d/pid" "$d/addresses" "$d/host" "$d/host.pub" "$d/public"
+}
+mkdir -p "$d"
+if [ "$1" = stop ]; then stop; exit; fi
+host=$d/host
+public=$d/public
+if [ -x /bin/heads ] || [ -f /lib/authority ]; then
+    [ "$1" = serve ]
+    host=/srv/.identity/host
+    public=$4
+else
+    [ "$1" = pair ]
+fi
+[ "$(id -u)" = 0 ]
+[ "$(uname -r)" = 4.14.186 ]
+[ -x "$b/sshd" ]
+fw -C INPUT -i wlan0 -j RH3_WIFI
+fw -C RH3_WIFI -j DROP
+[ ! -e "$d/addresses" ] || { echo 'Already paired. Unpair first.'; exit 1; }
+ip=$2
+client=$3
+[ "$(busybox ip -4 -o addr show dev wlan0 | busybox awk '{split($4,a,"/");print a[1]}')" = "$ip" ]
+[ -s "$public" ]
+[ -e /lib/ld-linux-aarch64.so.1 ] || ln -s "$b/ld-linux-aarch64.so.1" /lib/ld-linux-aarch64.so.1
+[ -e /lib/aarch64-linux-gnu ] || ln -s "$b" /lib/aarch64-linux-gnu
+mkdir -p /dev/pts
+busybox grep -q ' /dev/pts devpts ' /proc/mounts || mount -t devpts -o nosuid,noexec,mode=620,gid=5 devpts /dev/pts
+[ -e /dev/ptmx ] || mknod -m 666 /dev/ptmx c 5 2
+[ -e /dev/random ] || mknod -m 600 /dev/random c 1 8
+busybox grep -qx 'operator:x:21001:21001:Operator:/home/operator:/bin/sh' /etc/passwd ||
+    printf 'operator:x:21001:21001:Operator:/home/operator:/bin/sh\n' >> /etc/passwd
+busybox grep -qx 'operator:x:21001:' /etc/group || echo 'operator:x:21001:' >> /etc/group
+echo /bin/sh >/etc/shells
+busybox cp /run/ssh-status /bin/status
+busybox chmod 755 /bin/status
+cat > /etc/profile <<'PROFILE'
+if [ "$(id -u)" = 21001 ]; then
+    export PATH=/bin
+    export PS1='dullahan$ '
+    umask 077
+    cd /home/operator/work || exit 1
+    status
+fi
+PROFILE
+busybox chmod 644 /etc/profile
+mkdir -p "$home/.ssh" "$home/work"
+busybox chmod 755 /home "$home" "$home/.ssh"
+busybox chown 21001:21001 "$home/work"
+busybox chmod 700 "$home/work"
+busybox chmod 644 /etc/shells
+busybox grep -qx 'sshd:x:21002:21002:sshd:/run/sshd:/bin/sh' /etc/passwd ||
+    printf 'sshd:x:21002:21002:sshd:/run/sshd:/bin/sh\n' >> /etc/passwd
+busybox grep -qx 'sshd:x:21002:' /etc/group || echo 'sshd:x:21002:' >> /etc/group
+mkdir -p /run/sshd /var/empty /var/run
+busybox chmod 755 /run/sshd
+if [ -f /lib/authority ]; then
+    [ -x /bin/authorize ] && [ -d /srv/.ssh-rate ] || exit 1
+    busybox grep -qx 'checker:x:21003:21003:Key check:/:/bin/sh' /etc/passwd ||
+        echo 'checker:x:21003:21003:Key check:/:/bin/sh' >>/etc/passwd
+    busybox grep -qx 'checker:x:21003:' /etc/group || echo 'checker:x:21003:' >>/etc/group
+    busybox cp "$public" /etc/ssh-head
+    busybox chmod 644 /etc/ssh-head
+    policy='AuthorizedKeysFile none
+PubkeyAcceptedAlgorithms ssh-ed25519
+AuthorizedKeysCommand /bin/authorize %t %k
+AuthorizedKeysCommandUser checker'
+else
+    policy='AuthorizedKeysFile .ssh/authorized_keys'
+    printf 'restrict,pty %s\n' "$(cat "$public")" >"$home/.ssh/authorized_keys"
+    busybox chmod 644 "$home/.ssh/authorized_keys"
+fi
+printf '%s %s\n' "$ip" "$client" >"$d/addresses"
+trap stop EXIT
+[ "$1" = serve ] || "$b/ssh-keygen" -q -t ed25519 -N "" -f "$d/host"
+busybox awk '/^ssh-ed25519 /{print "HOST",$2}' "$host.pub"
+cat >"$d/config" <<CONFIG
+Port 2222
+ListenAddress $ip
+AddressFamily inet
+HostKey $host
+PidFile $d/pid
+$policy
+StrictModes yes
+AllowUsers operator@$client
+PermitRootLogin no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+UsePAM no
+DisableForwarding yes
+PermitTunnel no
+PermitUserEnvironment no
+PermitUserRC no
+UseDNS no
+PrintMotd no
+PrintLastLog no
+MaxAuthTries 3
+MaxStartups 2:50:5
+MaxSessions 2
+LoginGraceTime 20
+ClientAliveInterval 30
+ClientAliveCountMax 2
+CONFIG
+"$b/sshd" -t -f "$d/config" 2>"$d/log"
+busybox setsid "$b/sshd" -D -e -f "$d/config" </dev/null >>"$d/log" 2>&1 &
+sleep 1
+[ -s "$d/pid" ]
+kill -0 "$(cat "$d/pid")"
+rule -I
+rule -C
+busybox setsid /bin/sh /run/ssh-snapshot "$(cat "$d/pid")" </dev/null >/dev/null 2>&1 &
+trap - EXIT
+echo READY

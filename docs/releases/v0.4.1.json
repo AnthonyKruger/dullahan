@@ -1,0 +1,15 @@
+{
+  "device": "Armor 8 Pro RH3 V3.05",
+  "target": "boot_a",
+  "system_sha256": "072bf1fb6cdf8934a66a0f85632b1e5da364f256839d9e893b727e7969e5af31",
+  "stock": {
+    "boot_a.img": "d43df845e65b680f7bceaa677b66f4c7e5c39d3dd90099c2a9016b20081a4623",
+    "dtbo_a.img": "0612f0b6e635f4715fda1b1a26435ad2275ef54b68fa15e4280654d1b893142a"
+  },
+  "artifacts": {
+    "dullahan-v0.4.1-rh3-recovery.img": {
+      "bytes": 15808512,
+      "sha256": "e95ed67b571fac454acd5a14dc7e6411d4fafd9fcfa97eed897421b6fd7a4f49"
+    }
+  }
+}

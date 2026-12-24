@@ -1,0 +1,25 @@
+#!/bin/sh
+# Only a private RAM mount namespace can run this package.
+set -eu
+umask 077
+[ "$(busybox readlink /proc/self/ns/mnt)" != "$(busybox readlink /proc/1/ns/mnt)" ]
+[ "$(busybox wc -l < /proc/swaps)" -eq 1 ]
+case "$1" in check|install) ;; *) exit 1 ;; esac
+case "$PWD" in /run/dullahan.??????) ;; *) exit 1 ;; esac
+[ "$(busybox sha256sum bundle.tgz)" = "$2  bundle.tgz" ]
+mkdir jail
+mount -t tmpfs -o size=192m,nosuid,mode=700 tmpfs jail
+busybox grep -Fq " $PWD/jail tmpfs " /proc/mounts
+busybox tar xzf bundle.tgz -C jail
+cd jail
+mkdir -p dev/mapper sys proc run/cryptsetup tmp data
+mount -t sysfs -o ro,nodev,nosuid,noexec sysfs sys
+mount -t proc -o ro,nodev,nosuid,noexec proc proc
+mknod dev/null c 1 3
+mknod dev/zero c 1 5
+mknod dev/random c 1 8
+mknod dev/urandom c 1 9
+IFS=: read -r major minor <sys/class/misc/device-mapper/dev
+mknod dev/mapper/control c "$major" "$minor"
+ln -s busybox bin/sh
+exec busybox chroot "$PWD" /bin/sh /entry "$1"

@@ -1,0 +1,155 @@
+#!/bin/sh
+# One command per signed challenge. No console or password fallback.
+set -efu
+export PATH=/bin LC_ALL=C
+umask 077
+ulimit -c 0
+stty -echo -isig
+exec 2>/dev/null
+work=$(busybox mktemp -d /run/head.XXXXXX)
+cleanup() {
+    result=$?
+    busybox rm -rf "$work"
+    if [ "$result" != 0 ]; then printf '\nDENIED\n'; else printf '\nDONE\n'; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+. /lib/authority
+lab=/run/ssh-lab
+keygen() { "$lab/ld-linux-aarch64.so.1" --library-path "$lab" "$lab/ssh-keygen" "$@"; }
+role=$(cat /etc/role)
+echo yes >/run/console-open
+disk=$(cat /etc/disk)
+actual=$(/bin/layout "/sys/block/$disk" "$disk")
+[ "$actual" = "$(cat /etc/rh3-layout)" ]
+part=/sys/block/$disk/${disk}50
+holders=$(ls "$part/holders")
+if [ "$role" = server ]; then
+    [ "$holders" = dm-0 ]
+    [ "$(cat /sys/block/dm-0/dm/name)" = dullahan ]
+    busybox awk -v dev="$(cat /sys/block/dm-0/dev)" '$3==dev && $4=="/state" && $5=="/srv" && $6~/^rw,/ {ok=1} END {exit !ok}' /proc/self/mountinfo
+else
+    [ -z "$holders" ]
+fi
+IFS=: read -r major minor <"$part/dev"
+target=$work/device
+mknod -m 600 "$target" b "$major" "$minor"
+[ "$(busybox blockdev --getsize64 "$target")" = 120465620992 ]
+mkdir -p /run/cryptsetup /dev/mapper
+if [ ! -c /dev/mapper/control ]; then
+    IFS=: read -r major minor </sys/class/misc/device-mapper/dev
+    mknod -m 600 /dev/mapper/control c "$major" "$minor"
+fi
+[ -e /dev/random ] || mknod -m 600 /dev/random c 1 8
+load
+# Wait for the kernel RNG to be initialized before issuing challenges.
+nonce=$(/bin/nonce)
+valid_secret "$nonce" || exit 1
+echo "D6 $nonce"
+read -r -t 120 action arg digest signature extra
+[ -z "$extra" ]
+[ "${#signature}" -lt 768 ]
+case "$action" in
+    recover)
+        proposed=$arg
+        valid_public "$proposed" || exit 1
+        [ "$public" != "$proposed" ]
+        signer=$proposed
+        reserve recovery ;;
+    *)
+        signer=$public
+        reserve auth ;;
+esac
+printf 'head ssh-ed25519 %s\n' "$signer" >"$work/allowed"
+printf '%s' "$signature" | busybox base64 -d >"$work/sig"
+printf 'D6 %s %s %s %s\n' "$nonce" "$action" "$arg" "$digest" |
+    keygen -Y verify -f "$work/allowed" -I head -n dullahan-v06 -s "$work/sig" >/dev/null
+case "$action" in
+    boot|inspect|recover)
+        valid_secret "$digest" || exit 1
+        echo KEY
+        IFS= read -r -t 60 payload
+        actual=$(printf '%s' "$payload" | busybox sha256sum)
+        [ "${actual%% *}" = "$digest" ]
+        if [ "$action" = recover ]; then
+            set -- $payload
+            [ "$#" = 3 ]
+            for field in "$@"; do valid_secret "$field" || exit 1; done
+            [ "$1" != "$2" ] && [ "$1" != "$3" ] && [ "$2" != "$3" ] || exit 1
+            printf '%s' "$1" >"$work/current"
+            printf '%s:%s' "$2" "$proposed" >"$work/owner"
+            printf '%s' "$3" >"$work/rescue"
+            rotate
+            echo ROTATED
+            exit 0
+        fi
+        valid_secret "$payload" || exit 1
+        printf '%s:%s' "$payload" "$public" >"$work/owner"
+        verify_slot "$bank" "$work/owner"
+        retire "$((2-bank))" ;;
+    *) [ "$digest" = - ] ;;
+esac
+auth='0 0 -'
+save
+case "$action" in
+    status) echo "D6 $role" ;;
+    health) /run/hwd status ;;
+    check) /bin/check ;;
+    layout) /bin/layout ;;
+    mounts) cat /proc/mounts ;;
+    inspect|boot)
+        /bin/volume "$action" "$bank" "$work/owner"
+        if [ "$action" = boot ]; then echo ready >/run/handoff; fi ;;
+    reboot|fastboot)
+        if [ "$role" = server ]; then
+            [ "$action" = reboot ]
+            /run/ssh-access stop
+            /bin/account reboot
+        else
+            /bin/control "$action"
+        fi ;;
+    slot|confirm)
+        if [ "$role" = server ]; then /bin/slot "$action"
+        else
+            [ "$role" = recovery ] && [ "$action" = slot ] || exit 1
+            /bin/control status
+            cat /run/confirmation
+        fi ;;
+    *)
+        [ "$role" = server ]
+        case "$action" in
+            identity|start)
+                host=/srv/.identity/host
+                if [ -f /srv/.new-body ]; then
+                    mkdir -m 700 /srv/.identity
+                    keygen -q -t ed25519 -C body -N '' -f "$host" </dev/null
+                    busybox chmod 600 "$host.pub"
+                    busybox rm /srv/.new-body
+                    busybox sync
+                fi
+                [ "$(busybox stat -c %u:%a:%h "$host")" = 0:600:1 ]
+                body=$(keygen -y -P '' -f "$host" </dev/null)
+                [ "$body" = "$(cat "$host.pub")" ]
+                set -- $body
+                valid_public "$2" || exit 1
+                echo "BODY $2"
+                if [ "$action" = start ]; then
+                    printf '%s\n' "$arg" | busybox awk -F. 'NF!=4 {exit 1}
+                        {for(i=1;i<=4;i++) if ($i!~/^(0|[1-9][0-9]?[0-9]?)$/ || $i>255) exit 1}
+                        !($1==10 || ($1==192 && $2==168) || ($1==172 && $2>=16 && $2<=31)) {exit 1}'
+                    ip=$(busybox ip -4 -o addr show dev wlan0 | busybox awk '{split($4,a,"/");print a[1]}')
+                    [ -n "$ip" ] && [ "$ip" != "$arg" ] || exit 1
+                    echo "ssh-ed25519 $public" >"$work/public"
+                    /run/ssh-access serve "$ip" "$arg" "$work/public"
+                    echo "ONLINE $ip"
+                fi ;;
+            stop) /run/ssh-access stop ;;
+            wifi) /bin/wifi ;;
+            network) /bin/wifi status ;;
+            disconnect) /run/ssh-access stop; /bin/wifi disconnect ;;
+            run)
+                command=$(printf '%s' "$arg" | busybox base64 -d)
+                /bin/account run "$command" </dev/null ;;
+            *) exit 1 ;;
+        esac ;;
+esac

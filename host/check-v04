@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Offline staging checks plus optional read-only bootloader queries. Never flashes."""
+import argparse
+import recovery
+from hashlib import file_digest
+import json
+from pathlib import Path
+import re
+import subprocess
+
+root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('stock', type=Path)
+parser.add_argument('--profile', type=Path, required=True)
+parser.add_argument('--fastboot', type=Path, help='Optional path to platform-tools fastboot')
+parser.add_argument('--replace-failed-a', action='store_true',
+                    help='Check the recovery-only retest after the observed A retry exhaustion')
+args = parser.parse_args()
+
+
+def check(path, digest, length=None):
+    with path.open('rb') as stream:
+        actual = file_digest(stream, 'sha256').hexdigest()
+    if actual != digest or (length is not None and path.stat().st_size != length):
+        raise SystemExit(f'STOP mismatch {path.name}')
+    print('Verified', path.name)
+
+
+for release in ['v0.2.1','v0.4'] + (['v0.4.1'] if args.replace_failed_a else []):
+    manifest = json.loads((root/f'docs/releases/{release}.json').read_text())
+    for name, data in manifest['artifacts'].items():
+        check(root/'output'/release/name,data['sha256'],data['bytes'])
+        if name.startswith('dullahan-') and data['bytes'] > 33554432:
+            raise SystemExit('STOP slot overflow')
+recovery.stock(args.stock, args.profile.absolute())
+print("Verified registered stock backup for selected Body")
+if not args.fastboot:
+    print('Offline checks only. Current bootloader state has not been queried.')
+    raise SystemExit(0)
+
+
+def query(*cmd):
+    res = subprocess.run([args.fastboot,*cmd],text=True,capture_output=True,timeout=10,check=True)
+    return res.stdout+res.stderr
+
+
+devices = [s.split()[0] for s in query('devices').splitlines() if s.endswith('fastboot')]
+if len(devices)!=1:
+    raise SystemExit('STOP connect one device in physical fastboot')
+
+
+def get(name):
+    raw=query('-s',devices[0],'getvar',name)
+    result=re.search(r'^'+re.escape(name)+r':\s*(\S+)',raw,re.M)
+    if not result:
+        raise SystemExit(f'STOP cannot verify {name}')
+    value=result[1]
+    print(name,value)
+    return value
+
+
+for name,wanted in [('product','k71v1_64_bsp'),('is-userspace','no'),('unlocked','yes'),
+                    ('slot-count','2'),('current-slot','b'),('slot-successful:b','yes'),
+                    ('slot-unbootable:b','no')]:
+    if get(name)!=wanted:
+        raise SystemExit(f'STOP unexpected {name}')
+if args.replace_failed_a:
+    if get('slot-successful:a')!='no' or get('slot-unbootable:a')!='yes':
+        raise SystemExit('STOP expected prior failed A')
+elif get('slot-unbootable:a')!='no':
+    raise SystemExit('STOP slot A is unbootable')
+for slot in 'ab':
+    if int(get('partition-size:boot_'+slot),16)!=33554432:
+        raise SystemExit('STOP unexpected capacity')
+print('Read-only preflight passed. Verify physical device identity separately.')

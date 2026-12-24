@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Read CSV from the RAM recorder through an idle DULLΛHΛN USB console."""
+import argparse
+import fcntl
+import os
+import re
+import secrets
+import select
+import sys
+
+from serial_port import capture_until, configure_port, locate_port
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", default="1-9")
+    parser.add_argument("--minutes", type=int, help="Last N minutes, default all retained")
+    args = parser.parse_args()
+    if args.minutes is not None and not 1 <= args.minutes <= 10080:
+        parser.error("minutes must be between 1 and 10080")
+    port = locate_port(args.port)
+    if not port:
+        sys.exit("No RH3 USB console on that port.")
+    token = secrets.token_hex(8).encode()
+    cmd = (b'printf "START_%s\\n" ' + token + b'; /run/hwd-metrics export ' +
+           (str(args.minutes).encode() if args.minutes else b'') +
+           b'; printf "DONE_%s %s\\n" ' + token + b' "$?"\r')
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        configure_port(fd)
+        os.write(fd, b'\r')
+        if not capture_until(fd, bytearray(), b'rh3# ', 3):
+            sys.exit("Expected an idle shell prompt.")
+        if os.write(fd, cmd) != len(cmd):
+            sys.exit("Short command write")
+        data = bytearray()
+        while b'DONE_' + token + b' 0' not in data[-256:]:
+            if b'DONE_' + token + b' ' in data[-256:] and re.search(rb'DONE_' + token + rb' [1-9]', data[-256:]):
+                sys.exit("Recorder export failed.")
+            if len(data) > 64*1024*1024 or not select.select([fd], [], [], 10)[0]:
+                sys.exit("Export stalled or exceeded limit.")
+            block = os.read(fd, 65536)
+            if not block:
+                sys.exit("USB disconnected.")
+            data.extend(block)
+    finally:
+        os.close(fd)
+    csv = data.replace(b'\r', b'').partition(b'START_' + token + b'\n')[2].partition(b'DONE_' + token)[0]
+    if not csv.startswith(b'uptime_s,') or any(
+            line.count(b',') != 17 or not re.fullmatch(rb'[a-zA-Z0-9_,.\-]+', line)
+            for line in csv.splitlines()):
+        sys.exit("Unexpected CSV response.")
+    sys.stdout.buffer.write(csv)
+
+
+if __name__ == "__main__":
+    main()

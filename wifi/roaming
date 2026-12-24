@@ -1,0 +1,66 @@
+# Sourced under the v0.8 network policy lock. A prefixed Body pin opts in.
+roam=
+runtime=/run/wifi/discovery
+read_policy() {
+    roam=
+    case "$pin" in
+        d9-*) roam=d9-; pin=${pin#d9-};;
+    esac
+}
+discovery_rule() {
+    XTABLES_LIBDIR=/run/fw /run/net/ld-linux-aarch64.so.1 --library-path /run/net:/run/fw \
+        /run/fw/xtables-legacy-multi iptables "$1" RH3_WIFI -i wlan0 -s "$2" -p udp --dport 42222 -j ACCEPT
+}
+discovery_alive() {
+    [ -s "$runtime/pid" ] && read -r responder <"$runtime/pid" &&
+        [ "$(busybox readlink "/proc/$responder/exe")" = /bin/discovery ]
+}
+discovery_down() {
+    [ -d "$runtime" ] || return 0
+    if discovery_alive; then kill "$responder" 2>/dev/null || :; fi
+    if [ -s "$runtime/subnet" ]; then
+        read -r previous <"$runtime/subnet"
+        if discovery_rule -C "$previous" 2>/dev/null; then discovery_rule -D "$previous"; fi
+    fi
+    busybox rm -rf "$runtime"
+}
+discovery_up() {
+    [ "$roam" = d9- ] || return 0
+    body_key
+    [ "$body" = "$pin" ]
+    subnet=$(busybox ip -4 -o addr show dev wlan0 | busybox awk '{print $4}')
+    [ "${subnet%/*}" = "$ip" ]
+    if discovery_alive && [ "$(cat "$runtime/subnet")" = "$subnet" ]; then return 0; fi
+    discovery_down
+    mkdir -m 700 "$runtime"
+    generation=$(/bin/nonce)
+    valid_secret "$generation" || exit 1
+    echo "$generation" >"$runtime/generation"
+    echo "$subnet" >"$runtime/subnet"
+    (cd "$runtime" && exec busybox setsid /bin/discovery "$ip" "$head" "$pin" "$generation") </dev/null >/dev/null 2>&1 &
+    tries=0
+    until discovery_alive; do
+        tries=$((tries+1))
+        [ "$tries" -lt 30 ] || { discovery_down; exit 1; }
+        busybox usleep 100000
+    done
+    discovery_rule -I "$subnet" && discovery_rule -C "$subnet" || { discovery_down; exit 1; }
+}
+relocate() {
+    # Recheck everything after obtaining the lock. An earlier responder
+    # cannot race a disconnect, ownership transfer, lease change or stop.
+    profile || exit 1
+    [ "$roam" = d9- ] && [ -f "$d/managed" ] && [ ! -f "$d/paused" ] &&
+        [ ! -f "$d/ssh-paused" ] && discovery_alive &&
+        [ "$3" = "$(cat "$runtime/generation")" ] || exit 1
+    address
+    private_ip "$1"
+    [ "$ip" = "$2" ] && [ "$ip" != "$1" ] || exit 1
+    body_key
+    [ "$body" = "$pin" ]
+    if listening && [ "$source" = "$1" ] && [ "$client" = "$1" ]; then return 0; fi
+    /run/ssh-access stop
+    client=$1
+    serve
+    persist_profile
+}

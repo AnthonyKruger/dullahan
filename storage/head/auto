@@ -1,0 +1,39 @@
+# Sourced by locked boot B only. Token 1 is a software device identity,
+# readable before unlock. It contains no LUKS slot or Head private key.
+body_key() {
+    record=$(cryptsetup token export --token-id 1 "$target")
+    seed=$(printf '%s\n' "$record" | busybox sed -n 's/^{"type":"dullahan-v7","keyslots":\[\],"seed":"\([a-f0-9]*\)"}$/\1/p')
+    valid_secret "$seed" || exit 1
+    printf '%s' "$seed" >"$work/seed"
+}
+enroll() {
+    if ! cryptsetup token export --token-id 1 "$target" >/dev/null; then
+        seed=$(/bin/nonce)
+        valid_secret "$seed" || exit 1
+        printf '{"type":"dullahan-v7","keyslots":[],"seed":"%s"}' "$seed" >"$work/identity"
+        cryptsetup token import --token-id 1 --json-file "$work/identity" "$target"
+    fi
+    body_key
+    (cd "$work" && /bin/autotls pin)
+}
+automatic() {
+    reserve auth
+    body_key
+    printf 'head ssh-ed25519 %s\n' "$public" >"$work/allowed"
+    mode=$(stty -g)
+    stty raw -echo
+    result=0
+    (cd "$work" && /bin/autotls "$nonce" "$public") || result=1
+    stty "$mode"
+    [ "$result" = 0 ] || exit 1
+    payload=$(cat "$work/payload")
+    valid_secret "$payload" || exit 1
+    printf '%s:%s' "$payload" "$public" >"$work/owner"
+    verify_slot "$bank" "$work/owner"
+    retire "$((2-bank))"
+    auth='0 0 -'
+    save
+    /bin/volume boot "$bank" "$work/owner"
+    echo ready >/run/handoff
+    exit 0
+}

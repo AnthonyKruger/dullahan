@@ -1,0 +1,29 @@
+#!/bin/sh
+# This is the only formatter shipped. Its only target is a new RAM file.
+set -eu
+export PATH=/bin
+[ "$(busybox wc -l < /proc/swaps)" -eq 1 ]
+[ "$(busybox awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -gt 262144 ]
+[ ! -e /dev/upper-loop ]
+[ "$(cat /sys/block/loop3/size)" = 0 ]
+[ ! -e /sys/block/loop3/loop/backing_file ]
+[ -z "$(ls /sys/block/loop3/holders)" ]
+mount -t tmpfs -o mode=0700,size=132m,nodev,nosuid tmpfs /scratch
+[ "$(busybox stat -f -c %T /scratch)" = tmpfs ]
+busybox truncate -s 128M /scratch/write.img
+IFS=: read -r major minor </sys/block/loop3/dev
+[ "$major" = 7 ]
+mknod -m 600 /dev/upper-loop b "$major" "$minor"
+busybox losetup /dev/upper-loop /scratch/write.img
+[ "$(cat /sys/block/loop3/loop/backing_file)" = /scratch/write.img ]
+[ "$(cat /sys/block/loop3/size)" = 262144 ]
+[ "$(busybox blockdev --getsize64 /dev/upper-loop)" = 134217728 ]
+/bin/mke2fs -q -t ext4 -b 4096 -E nodiscard /dev/upper-loop
+mount -t ext4 -o nosuid /dev/upper-loop /overlay
+mkdir /overlay/upper /overlay/work
+mount -t overlay -o lowerdir=/lower,upperdir=/overlay/upper,workdir=/overlay/work,nosuid overlay /newroot
+# Directory replacement regressed with a plain tmpfs upper on RH3.
+busybox rm /newroot/.probe/old
+busybox rmdir /newroot/.probe
+mkdir /newroot/.probe
+[ ! -e /newroot/.probe/old ] && [ -f /lower/.probe/old ]

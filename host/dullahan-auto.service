@@ -1,0 +1,16 @@
+[Unit]
+Description=Dullahan paired USB unlock
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+ExecStart=%h/.local/bin/dullahan auto watch
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

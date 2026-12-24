@@ -1,0 +1,101 @@
+#!/bin/sh
+set -eu
+set +x
+umask 077
+export PATH=/bin LD_LIBRARY_PATH=/lib LC_ALL=C
+/bin/busybox --install -s /bin
+die() { echo "STOP $*" >&2; exit 1; }
+check_image() {
+    [ "$(stat -c %s "$1")" = 67108864 ] || die length
+    echo "$(cat /etc/hash)  $1" | sha256sum -c -
+}
+fresh() {
+    /bin/check
+    check_image /system.img
+    # Treat operational failures and existing volumes as unsafe.
+    if cryptsetup isLuks /dev/userdata; then die existing-LUKS; else [ "$?" = 1 ] || die probe; fi
+    # Also catch damaged LUKS2 with a secondary header and plain ext4.
+    for n in 16 32 64 128 256 512 1024 2048 4096; do
+        sig=$(od -An -tx1 -j "$((1024*n))" -N6 /dev/userdata | tr -d ' \n')
+        [ "${#sig}" = 12 ] && [ "$sig" != 534b554cbabe ] || die secondary-header
+    done
+    sig=$(od -An -tx1 -j 1080 -N2 /dev/userdata | tr -d ' \n')
+    [ "${#sig}" = 4 ] && [ "$sig" != 53ef ] || die ext4
+}
+fresh
+if [ "$1" = check ]; then echo CHECK_ONLY; exit 0; fi
+[ "$1" = install ] && [ -t 0 ] || die terminal
+opened=0
+mounted=0
+cleanup() {
+    set +e
+    stty echo
+    rm -f /run/owner /run/rescue
+    if [ "$mounted" = 1 ]; then umount /data; fi
+    if [ "$opened" = 1 ]; then cryptsetup close provision; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+read_secret() {
+    printf '%s (hidden)\n' "$1"
+    IFS= read -r first
+    [ "${#first}" -ge "$3" ] && [ "${#first}" -le 128 ] || die length
+    printf 'Repeat %s\n' "$1"
+    IFS= read -r second
+    [ "$first" = "$second" ] || die mismatch
+    printf '%s' "$first" > "$2"
+    unset first second
+}
+stty -echo
+read_secret 'Owner passphrase' /run/owner 16
+read_secret 'Separate saved recovery secret' /run/rescue 32
+stty echo
+if cmp -s /run/owner /run/rescue; then die duplicate; fi
+echo 'This destroys Android userdata. Confirm backups and offline recovery secret.'
+echo 'Type ERASE RH3 USERDATA 50 to proceed'
+IFS= read -r answer
+[ "$answer" = 'ERASE RH3 USERDATA 50' ] || die cancelled
+fresh
+kdf='--pbkdf argon2id --pbkdf-memory 65536 --pbkdf-parallel 2 --pbkdf-force-iterations 4'
+target=/dev/userdata
+dev=/dev/mapper/provision
+cryptsetup luksFormat --batch-mode --type luks2 --label DULLAHAN --sector-size 4096 \
+    $kdf --key-slot 0 --key-file /run/owner "$target"
+cryptsetup luksAddKey --batch-mode $kdf --key-slot 1 --key-file /run/owner "$target" /run/rescue
+cryptsetup open --test-passphrase --key-slot 1 --key-file /run/rescue "$target"
+cryptsetup open --type luks2 --key-slot 0 --key-file /run/owner "$target" provision
+opened=1
+dm=$(ls /sys/block/sdc/sdc50/holders)
+[ "$dm" = dm-0 ] && [ "$(cat /sys/block/dm-0/dm/name)" = provision ] || die mapping
+[ "$(ls /sys/block/dm-0/slaves)" = sdc50 ] || die backing
+IFS=: read -r major minor </sys/block/dm-0/dev
+[ "$(stat -Lc '%t:%T' "$dev")" = "$(printf '%x:%x' "$major" "$minor")" ] || die identity
+/bin/mke2fs -q -t ext4 -b 4096 -m 1 -i 65536 -J size=64 -E nodiscard,lazy_itable_init=1 -L dullahan "$dev"
+mount -t ext4 -o nosuid,nodev,noexec "$dev" /data
+mounted=1
+mkdir -m 700 /data/state /data/state/cloud /data/state/config
+cp /system.img /data/system.new
+sync
+check_image /data/system.new
+mv /data/system.new /data/system.img
+sync
+echo v0.4 >/data/ready.new
+sync
+mv /data/ready.new /data/ready
+sync
+umount /data
+mounted=0
+cryptsetup close provision
+opened=0
+cryptsetup open --readonly --key-slot 1 --key-file /run/rescue "$target" provision
+opened=1
+/bin/e2fsck -fn "$dev"
+mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$dev" /data
+mounted=1
+check_image /data/system.img
+[ "$(cat /data/ready)" = v0.4 ] && [ -d /data/state/cloud ] || die verification
+umount /data
+mounted=0
+cryptsetup close provision
+opened=0
+echo PROVISION_VERIFIED

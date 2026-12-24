@@ -1,0 +1,31 @@
+post_install() {
+    local key=FFE05A0A11D5962840FA7C28E921B307060917E0
+    echo 'Adding signed Dullahan Head updates from packages.dullahanlinux.com to pacman (system-wide signing trust).'
+    if grep -Eq '^[[:space:]]*\[dullahan\]' /etc/pacman.conf; then
+        echo 'Leaving existing repository configuration untouched.'
+        return
+    fi
+    if ! pacman-key --list-keys "$key" >/dev/null 2>&1; then
+        pacman-key --add /usr/share/keyrings/dullahan.gpg || return 1
+        install -Dm600 /dev/null /var/lib/dullahan-head/imported || return 1
+    fi
+    if test -f /var/lib/dullahan-head/imported; then
+        pacman-key --lsign-key "$key" || return 1
+    fi
+    if ! grep -Fxq 'Include = /etc/pacman.d/dullahan.conf' /etc/pacman.conf; then
+        printf '\nInclude = /etc/pacman.d/dullahan.conf\n' >>/etc/pacman.conf
+    fi
+}
+
+post_upgrade() {
+    if [[ $2 == 0.22-* || $2 == 0.23-[123] ]]; then post_install; fi
+}
+
+pre_remove() {
+    sed -i '\|^Include = /etc/pacman\.d/dullahan\.conf$|d' /etc/pacman.conf
+    if test -f /var/lib/dullahan-head/imported; then
+        pacman-key --delete FFE05A0A11D5962840FA7C28E921B307060917E0 || return 1
+        rm /var/lib/dullahan-head/imported
+        rmdir --ignore-fail-on-non-empty /var/lib/dullahan-head
+    fi
+}

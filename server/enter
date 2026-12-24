@@ -1,0 +1,35 @@
+#!/bin/bash
+# dullahan-systemd-v1
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8
+install -dm700 /var/lib/dullahan
+if ! id steward >/dev/null 2>&1; then useradd -m -s /bin/bash steward; fi
+test -x /usr/sbin/policy-rc.d
+test -x /usr/lib/openssh/sftp-server
+fw() { iptables-legacy -w 5 "$@"; }
+fw -C INPUT -i "$1" -j RH3_WIFI
+fw -C RH3_WIFI -j DROP
+if ! fw -S DULL_SERVICES >/dev/null 2>&1; then fw -N DULL_SERVICES; fi
+fw -C RH3_WIFI -j DULL_SERVICES 2>/dev/null || fw -I RH3_WIFI -j DULL_SERVICES
+if [ -e /run/dullahan/started ]; then
+    # The boot controller can move the paired Head while Debian stays up.
+    # Keep its live SSH rule across manager restarts. Drop temporary openings
+    # by exact rule so a concurrent Head move cannot shift a rule number.
+    rules=$(fw -S DULL_SERVICES)
+    while read -r rule; do
+        case "$rule " in
+            *" --dport 2223 "*) continue ;;
+            "-A DULL_SERVICES "*)
+                set -f
+                fw -D ${rule#-A }
+                set +f ;;
+        esac
+    done <<RULES
+$rules
+RULES
+else
+    fw -F DULL_SERVICES
+    fw -A DULL_SERVICES -i "$1" -s "$2/32" -p tcp --dport 2223 -j ACCEPT
+    touch /run/dullahan/started
+fi
+exec /run/dullahan/manager "$1" "$2"

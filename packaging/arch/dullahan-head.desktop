@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Dullahan Head
+Exec=/usr/bin/dullahan-console
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;

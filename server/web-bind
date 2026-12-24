@@ -1,0 +1,22 @@
+# One-time enrollment for existing Heads. Sourced by the signed USB gate.
+# The regular Head signature has already been checked. Never invoke the
+# Debian manager, store the security key, or change a credential slot.
+if [ "$action" = server-web-bind ]; then
+    [ "$role" = server ] && [ "$arg" = - ] || exit 1
+    [ "$public" = "$(cat /run/paired-head)" ] || exit 1
+    /bin/server-control server-web-check || exit 1
+    valid_secret "$digest" || exit 1
+    reserve recovery || exit 1
+    echo KEY
+    IFS= read -r -t 60 payload || exit 1
+    valid_secret "$payload" || exit 1
+    actual=$(printf '%s' "$payload" | busybox sha256sum) || exit 1
+    [ "${actual%% *}" = "$digest" ] || exit 1
+    printf '%s' "$payload" >"$work/current" || exit 1
+    verify_slot "$((bank+1))" "$work/current" || exit 1
+    auth='0 0 -'
+    recovery='0 0 -'
+    save || exit 1
+    echo SECURITY_KEY_VERIFIED
+    exit 0
+fi

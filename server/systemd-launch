@@ -1,0 +1,50 @@
+# Only a signed systemd kit opts into the new lifecycle. Older manager
+# slots retain their original launch and shutdown paths.
+if busybox grep -qx '# dullahan-systemd-v1' "$kit/enter"; then
+    [ -d "$root/sys" ] && [ ! -L "$root/sys" ] || exit 1
+    [ -x "$root/usr/lib/systemd/systemd" ] || exit 1
+    [ "$iface" = wlan0 ] || exit 1
+    case "$head" in ''|*[!0-9.]*) exit 1;; esac
+    mkdir -p "$root/run/lock" "$root/run/systemd/system/sysinit.target.wants"
+    mount -t tmpfs -o mode=1777,nosuid,nodev,size=8m tmpfs "$root/run/lock"
+    mount -t tmpfs -o mode=1777,nosuid,nodev,size=64m tmpfs "$root/tmp"
+    mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$root/sys"
+    mount --bind "$root/proc/sys" "$root/proc/sys"
+    mount -o remount,bind,ro "$root/proc/sys"
+    cg=/run/server/cgroup
+    mkdir -p "$cg"
+    mount -t cgroup2 -o nosuid,nodev,noexec none "$cg"
+    mkdir -p "$cg/debian"
+    mount --bind "$cg" "$root/sys/fs/cgroup"
+    mount -o remount,bind,ro "$root/sys/fs/cgroup"
+    mount --bind "$cg/debian" "$root/sys/fs/cgroup/debian"
+    echo 0 >"$cg/debian/cgroup.procs"
+    busybox ln -s null "$root/dev/console"
+    busybox hostname dullahan
+    mkdir -p "$root/run/systemd/system.conf.d"
+    printf '[Manager]\nDefaultTimeoutStopSec=8s\n' >"$root/run/systemd/system.conf.d/dullahan.conf"
+    units="$root/run/systemd/system"
+    # The uplink stays under the boot environment's DHCP and firewall.
+    for unit in systemd-networkd.service systemd-networkd.socket systemd-resolved.service networking.service NetworkManager.service nftables.service netfilter-persistent.service ufw.service wpa_supplicant.service dhcpcd.service console-getty.service; do
+        busybox ln -s /dev/null "$units/$unit"
+    done
+    cat >"$units/dullahan.service" <<UNIT
+[Unit]
+Description=Dullahan Head access
+DefaultDependencies=no
+After=systemd-tmpfiles-setup-dev.service
+Before=shutdown.target
+Conflicts=shutdown.target
+[Service]
+Environment=DULLAHAN_SYSTEMD=1
+ExecStart=/bin/bash /run/dullahan/enter $iface $head
+Restart=always
+RestartSec=3
+TimeoutStopSec=8
+UNIT
+    busybox ln -s ../dullahan.service "$units/sysinit.target.wants/dullahan.service"
+    export container=dullahan
+    exec busybox chroot "$root" /usr/bin/setpriv --no-new-privs \
+      --bounding-set=-all,+chown,+dac_override,+fowner,+fsetid,+kill,+setuid,+setgid,+setpcap,+net_admin,+net_raw,+net_bind_service,+sys_chroot,+setfcap \
+      /usr/lib/systemd/systemd --system
+fi

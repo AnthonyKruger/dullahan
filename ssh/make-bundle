@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Collect sshd, ssh-keygen and their libraries from verified Debian ARM64 packages."""
+from pathlib import Path
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+root = Path(sys.argv[1])
+out = Path(sys.argv[2]).resolve()
+
+
+def add(binary, dest):
+    if (dest / binary.name).exists():
+        return
+    dynamic = subprocess.check_output(["readelf", "-d", binary], text=True)
+    shutil.copy(binary, dest)
+    for dep in re.findall(r"NEEDED.*?\[(.*?)\]", dynamic):
+        for folder in ("lib/aarch64-linux-gnu", "usr/lib/aarch64-linux-gnu"):
+            if (root / folder / dep).is_file():
+                add(root / folder / dep, dest)
+                break
+        else:
+            sys.exit(f"Missing library {dep}")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    dest = Path(tmp) / "ssh-lab"
+    dest.mkdir()
+    for name in ("usr/sbin/sshd", "usr/bin/ssh-keygen"):
+        add(root / name, dest)
+    subprocess.run(["tar", "--owner=0", "--group=0", "--mtime=@0", "--sort=name",
+                    "-czf", out, "-C", tmp, "ssh-lab"], check=True)
+    print(hashlib.sha256(out.read_bytes()).hexdigest())

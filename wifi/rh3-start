@@ -1,0 +1,81 @@
+#!/bin/sh
+# Run from USB only on the RH3 in South Africa.
+set -eu
+export PATH=/bin
+umask 077
+cd /run
+[ "$(uname -r)" = 4.14.186 ]
+[ "$(busybox tr -d '\000' </sys/firmware/devicetree/base/model)" = MT6771V/C ]
+busybox sha256sum /run/gauge | busybox grep -q '^54b4359c45e14794a7f9eed2552c2a2796a875de53a7c5ca6ec53ad142de51f0 '
+[ ! -d /sys/module/wmt_drv ] && [ ! -e /vendor ] || exit 1
+[ ! -e /dev/rh3cal ]
+[ ! -e /sys/class/net/wlan0 ]
+busybox grep -qx PARTNAME=nvdata /sys/class/block/sdc7/uevent
+busybox grep -qx 8:39 /sys/class/block/sdc7/dev
+node() {
+    IFS=: read -r major minor <"/sys/class/$1/$1/dev"
+    mknod -m 600 "/dev/$1" c "$major" "$minor"
+}
+fw() {
+    XTABLES_LIBDIR=/run/fw /run/net/ld-linux-aarch64.so.1 --library-path /run/net:/run/fw /run/fw/xtables-legacy-multi "$@"
+}
+mkdir -p /vendor/firmware /lib/firmware /run/cal-source
+busybox tar xzf /run/wifi.tgz -C /vendor/firmware
+busybox cp /vendor/firmware/* /lib/firmware/
+busybox tar xzf /run/runtime.tgz -C /
+[ -e /dev/urandom ] || mknod -m 600 /dev/urandom c 1 9
+for t in iptables ip6tables; do
+    fw "$t" -N RH3_WIFI
+    fw "$t" -A RH3_WIFI -j DROP
+    fw "$t" -I INPUT -i wlan0 -j RH3_WIFI
+    fw "$t" -I FORWARD -i wlan0 -j DROP
+done
+fw iptables -I RH3_WIFI -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+fw iptables -I RH3_WIFI -p udp --sport 67 --dport 68 -j ACCEPT
+
+busybox insmod /vendor/firmware/wmt_drv.ko
+node wmtdetect
+# The property service is absent. Require the actual driver and chip evidence.
+libs=/apex/com.android.runtime/lib64/bionic:/system/lib64
+LD_LIBRARY_PATH=$libs /vendor/bin/wmt_loader >/run/wmt-loader.log 2>&1 || [ "$?" = 255 ]
+dmesg | busybox grep -q 'set current consys chipid (0x6771)'
+node stpwmt
+busybox insmod /vendor/firmware/wmt_chrdev_wifi.ko
+busybox insmod /vendor/firmware/wlan_drv_gen3.ko
+node wmtWifi
+LD_LIBRARY_PATH=/run/wmt-lib:$libs busybox setsid /vendor/bin/wmt_launcher -p /vendor/firmware/ -o 1 </dev/null >/run/wmt.log 2>&1 &
+sleep 2
+dmesg | busybox grep -q 'set STP mode success'
+
+# Copy only the device-specific payload locally. Never export calibration.
+(
+    mounted=0
+    clean() {
+        if [ "$mounted" = 1 ]; then busybox umount /run/cal-source; fi
+        busybox rm -f /dev/rh3cal
+    }
+    mknod -m 400 /dev/rh3cal b 8 39
+    trap clean EXIT
+    trap 'exit 1' INT TERM HUP
+    mount -t ext4 -o ro,noload,nodev,nosuid,noexec /dev/rh3cal /run/cal-source
+    mounted=1
+    src=/run/cal-source/APCFG/APRDEB/WIFI
+    [ ! -L "$src" ] && [ "$(busybox stat -c %s "$src")" = 1026 ] || exit 1
+    (printf WR-BUF:NVRAM; busybox head -c 1024 "$src") >/run/wifi-cal
+)
+trap 'busybox rm -f /run/wifi-cal' EXIT
+[ "$(busybox stat -c %s /run/wifi-cal)" = 1036 ]
+busybox dd if=/run/wifi-cal of=/dev/wmtWifi bs=1036 count=1
+busybox rm -f /run/wifi-cal
+printf 1 >/dev/wmtWifi
+busybox ip link set wlan0 up
+/run/net/ld-linux-aarch64.so.1 --library-path /run/net /run/net/iw reg set ZA
+if [ ! -f /etc/dullahan-version ]; then
+    ln -s /run/wifi/wifi /bin/wifi
+    busybox setsid /run/wifi/watch run </dev/null >/dev/null 2>&1 &
+fi
+if [ ! -e /run/hwd-metrics ]; then
+    busybox mv /run/metrics-bin /run/hwd-metrics
+    busybox setsid /run/hwd-metrics record </dev/null >/run/metrics.log 2>&1 &
+fi
+echo 'RAM trial ready. Run wifi to select a network.'

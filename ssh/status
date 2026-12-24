@@ -1,0 +1,33 @@
+#!/bin/sh
+# Run as operator. Only consume the root-owned read-only public snapshot.
+set -eu
+file=/run/operator-status
+[ -r "$file" ] || { echo "Waiting for the sampler."; exit 1; }
+read -r uptime rest </proc/uptime
+busybox awk -v now="${uptime%.*}" '
+function val(key, i) {
+    for (i=1;i<=NF;i++) if(index($i,key "=")==1) return substr($i,length(key)+2)
+    return "?"
+}
+function fresh(key, t) { t=val(key); return t~/^[0-9]+$/ && now>=t && now-t<=12 }
+function temp(t) { return t~/^-?[0-9]+$/ ? sprintf("%.1f C", t/1000) : "unknown" }
+/^now=/ && fresh("now") { reason=val("reason"); state=val("disabled"); usb=val("usb") }
+/^t=/ && fresh("t") { soc=val("estimated_percent") }
+/^estimated_percent=/ { minutes=val("runtime_min") }
+/^uptime_s=/ { current=fresh("uptime_s") }
+current && /^mtktscpu / { cpu=temp(val("mC")) }
+current && /^mtktsbattery / { bat=temp(val("mC")) }
+END {
+    printf "Uptime %dh %02dm   CPU %s   Battery %s\n",int(now/3600),int(now%3600/60),cpu?cpu:"unknown",bat?bat:"unknown"
+    printf "Charge estimate %s   USB %s   Charging %s (%s)\n",soc~/^[0-9]+[.][0-9]+$/?soc "%":"unknown",usb=="1"?"online":usb=="0"?"offline":"unknown",state=="1"?"paused":state=="0"?"enabled":"unknown",reason?reason:"unknown"
+    if (usb=="0" && soc~/^[0-9]+[.][0-9]+$/ && minutes~/^[0-9]+$/)
+        printf "Estimated runtime %dh %02dm at recent load (low confidence)\n",int(minutes/60),minutes%60
+}' "$file"
+
+if [ -r /run/wifi-watch.status ]; then
+    busybox awk -v now="${uptime%.*}" '{
+        split($1,a,"="); split($2,b,"="); split($4,c,"=")
+        if (now-b[2]>25 || now<b[2]) print "Wi-Fi monitor stale"
+        else printf "Wi-Fi %s   Rejoin requests %d\n", a[2], c[2]
+    }' /run/wifi-watch.status
+fi

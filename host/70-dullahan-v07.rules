@@ -1,0 +1,1 @@
+SUBSYSTEM=="tty", KERNEL=="ttyACM*", ATTRS{idVendor}=="0525", ATTRS{idProduct}=="a4a7", ATTRS{product}=="Armor 8 Pro headless shell", ATTRS{bcdDevice}=="0107", TAG+="uaccess"

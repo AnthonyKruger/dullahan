@@ -1,0 +1,9 @@
+[dullahan]
+name=Dullahan Head
+baseurl=https://packages.dullahanlinux.com/fedora/
+enabled=1
+includepkgs=dullahan-head
+gpgkey=file:///usr/share/dullahan/release.asc
+gpgcheck=1
+repo_gpgcheck=1
+skip_if_unavailable=False

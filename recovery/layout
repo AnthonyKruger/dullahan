@@ -1,0 +1,19 @@
+#!/bin/sh
+# Read kernel metadata only. Linux exports start and size in 512-byte units.
+set -eu
+disk=${1:-/sys/block/sdc}
+read -r capacity < "$disk/size"
+read -r logical < "$disk/queue/logical_block_size"
+printf 'disk %s %s\n' "$capacity" "$logical"
+for part in "$disk"/"${2:-sdc}"[0-9]*; do
+    [ -f "$part/partition" ] || exit 1
+    read -r number < "$part/partition"
+    read -r start < "$part/start"
+    read -r size < "$part/size"
+    name=
+    while IFS='=' read -r key value; do
+        if [ "$key" = PARTNAME ]; then name=$value; fi
+    done < "$part/uevent"
+    [ -n "$name" ] || exit 1
+    printf '%s %s %s %s\n' "$number" "$name" "$start" "$size"
+done

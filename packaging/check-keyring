@@ -1,0 +1,14 @@
+#!/bin/sh
+# Only the reviewed public release certificate may enter Head packages.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+key=packaging/repositories/release.gpg
+if [ ! -f "$key" ] || [ -L "$key" ]; then
+    echo "Missing regular public verification keyring. See docs/build.md." >&2
+    exit 1
+fi
+echo "5b746c61c8425baf48a305459d599cc4a336827471458e1904301995cdb27fa2  $key" | sha256sum --check --status || {
+    echo "Unexpected public verification keyring." >&2
+    exit 1
+}

@@ -1,0 +1,64 @@
+#!/bin/sh
+# Sourced by PID 1 after mounting sysfs. Keep USB startup independent of drivers.
+blank_display()
+{
+    brightness=/sys/class/leds/mt6370_pmu_bled/brightness
+    blank=/sys/class/graphics/fb0/blank
+    tries=0
+    while [ "$tries" -lt 30 ]; do
+        if [ -w "$brightness" ] && [ -w "$blank" ] &&
+           echo 0 > "$brightness" && echo 4 > "$blank" &&
+           [ "$(cat "$brightness")" = 0 ]; then
+            notice 'Display blanked'
+            return
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    notice 'Display blanking unavailable'
+}
+
+enable_zones()
+{
+    pending='mtktscpu mtktsbattery mtktscharger mtktscharger2'
+    tries=0
+    while [ "$tries" -lt 30 ]; do
+        for zone in /sys/class/thermal/thermal_zone*; do
+            [ -r "$zone/type" ] || continue
+            name=$(cat "$zone/type")
+            case " $pending " in
+                *" $name "*) ;;
+                *) continue ;;
+            esac
+            if [ -w "$zone/mode" ] && echo enabled > "$zone/mode" &&
+               [ "$(cat "$zone/mode")" = enabled ]; then
+                notice "Enabled $name"
+                remaining=
+                for wanted in $pending; do
+                    [ "$wanted" = "$name" ] || remaining="$remaining $wanted"
+                done
+                pending=${remaining# }
+                [ -n "$pending" ] || return 0
+            fi
+        done
+        tries=$((tries + 1))
+        sleep 1
+    done
+    notice "Missing thermal zones: $pending"
+}
+
+supervise()
+{
+    while :; do
+        "$@"
+        notice "$1 exited with status $?, retrying"
+        sleep 5
+    done
+}
+
+blank_display &
+enable_zones &
+supervise /run/hwd run &
+supervise /run/gauge count 2946 &
+supervise /run/thermal run &
+supervise /run/charge run &

@@ -1,0 +1,63 @@
+#!/bin/sh
+# PID 1 for the RAM-only RH3 development image.
+export PATH=/bin
+export HOME=/root
+umask 077
+
+. /lib/headless-usb.sh
+
+notice()
+{
+    printf '<6>rh3-headless: %s\n' "$*" 2>/dev/null > /dev/kmsg ||
+        printf 'rh3-headless: %s\n' "$*" >&2
+}
+
+remain_alive()
+{
+    notice "$*"
+    while :; do sleep 60; done
+}
+
+mount -t proc -o nosuid,nodev,noexec proc /proc ||
+    remain_alive 'Could not mount procfs'
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys ||
+    remain_alive 'Could not mount sysfs'
+if [ -r /lib/start-hardware ]; then
+    . /lib/start-hardware
+fi
+mount -t configfs -o nosuid,nodev,noexec configfs /config ||
+    remain_alive 'Could not mount configfs'
+
+# The stock Android early-init does this when its MediaTek driver exports it.
+init_done=/sys/module/musb_hdrc/parameters/kernel_init_done
+if [ -w "$init_done" ]; then
+    printf '1\n' > "$init_done" || notice 'MediaTek early USB flag was unavailable'
+fi
+
+gadget=/config/usb_gadget/rh3
+prepare_acm_gadget "$gadget" ||
+    remain_alive 'Could not configure the USB serial gadget'
+
+notice 'Waiting for a USB device controller'
+while :; do
+    udc=$(select_udc /sys/class/udc)
+    if [ -n "$udc" ] && bind_gadget "$gadget" "$udc"; then
+        notice "USB serial gadget bound to $udc"
+        break
+    fi
+    sleep 2
+done
+
+port=$(acm_port_number "$gadget") ||
+    remain_alive 'Invalid ACM serial port number'
+tty_name=ttyGS$port
+while ! create_tty_node "$tty_name" /sys/class/tty /dev; do
+    sleep 1
+done
+
+notice "USB shell waiting on $tty_name"
+while :; do
+    # Wait for Enter so the prompt is sent after the host opens the port.
+    getty -L -w -n -l /bin/usb-shell 115200 "$tty_name" vt100
+    sleep 1
+done

@@ -1,0 +1,20 @@
+#!/bin/bash
+# Run only in the disposable native ARM64 build VM.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::Languages=none update
+apt-get -y --no-install-recommends install mmdebstrap
+# systemd-sysv satisfies logrotate's scheduler dependency without installing cron.
+mmdebstrap --mode=root --variant=minbase --format=tar --architectures=arm64 \
+    --include=apt,debian-archive-keyring,ca-certificates,systemd,systemd-sysv,logrotate \
+    --include=iproute2,iputils-ping,iptables,curl,openssh-sftp-server \
+    --include=vim-tiny,procps,util-linux,passwd \
+    --aptopt='Acquire::Languages "none"' --aptopt='APT::Install-Recommends "false"' \
+    --dpkgopt='path-exclude=/usr/share/locale/*' \
+    --dpkgopt='path-include=/usr/share/locale/locale.alias' \
+    --dpkgopt='path-exclude=/usr/share/man/*' \
+    --dpkgopt='path-include=/usr/share/man/man[1-9]/*' \
+    trixie /server.tar \
+    'deb http://deb.debian.org/debian trixie main' \
+    'deb http://deb.debian.org/debian trixie-updates main' \
+    'deb http://deb.debian.org/debian-security trixie-security main'

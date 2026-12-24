@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+incargs=()
+for d in inc/system/core/*/{include,include_vndk} inc/system/libhidl/*/include inc/system/libhwbinder/include inc/generated-headers/{hardware/interfaces/keymaster/4.0,system/libhidl/transport/*/*}/*/gen;do incargs+=(-isystem "$d");done
+clang++ -target aarch64-linux-android30 -fPIE -fno-exceptions -fno-rtti -std=c++17 -Os -nostdinc++ -nostdlibinc -isystem inc/external/libcxx/include -isystem bionic/include -isystem bionic/kernel/uapi/asm-arm64 -isystem bionic/kernel/uapi -isystem bionic/kernel/android/uapi "${incargs[@]}" -c "$1" -o probe.o

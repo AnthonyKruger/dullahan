@@ -1,0 +1,9 @@
+#!/bin/sh
+# The console always invokes this with no arguments. VM tests pass a fixture.
+if actual=$(/bin/layout "${1:-/sys/block/sdc}" 2>/dev/null) &&
+    expected=$(cat /etc/rh3-layout) && [ -n "$expected" ] && [ "$actual" = "$expected" ]; then
+    echo 'RH3 layout matches all 52 partitions. Contents unverified.'
+else
+    echo 'RH3 layout unavailable or different. Stop.'
+    exit 1
+fi

@@ -1,0 +1,117 @@
+#!/bin/sh
+# Only the authenticated USB admin menu invokes this console.
+set -eu
+umask 077
+export PATH=/bin LC_ALL=C
+store=/srv/.identity
+lab=/run/ssh-lab
+[ "$(busybox id -u)" = 0 ] && [ -t 0 ] || exit 1
+# Match the mounted filesystem to the live mapping, not a user-created marker.
+encrypted=no
+for dm in /sys/block/dm-*; do
+    [ -r "$dm/dm/name" ] || continue
+    [ "$(cat "$dm/dm/name")" = dullahan ] || continue
+    busybox awk -v dev="$(cat "$dm/dev")" '$3==dev && $4=="/state" && $5=="/srv" && $6~/^rw,/ {ok=1} END {exit !ok}' /proc/self/mountinfo && encrypted=yes
+done
+[ "$encrypted" = yes ] || { echo 'Encrypted state required'; exit 1; }
+[ "$(busybox stat -c %u:%a /srv)" = 0:711 ] || exit 1
+[ -e /dev/random ] || mknod -m 600 /dev/random c 1 8
+[ -e /dev/urandom ] || mknod -m 600 /dev/urandom c 1 9
+keygen() { "$lab/ld-linux-aarch64.so.1" --library-path "$lab" "$lab/ssh-keygen" "$@"; }
+private() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ "$(busybox stat -c %u:%a:%h "$1")" = 0:600:1 ] || exit 1
+}
+valid() {
+    [ "${#1}" -eq 68 ] && printf '%s\n' "$1" | busybox grep -Eq '^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]+$'
+}
+body() {
+    [ -d "$store" ] && [ ! -L "$store" ] && [ "$(busybox stat -c %u:%a "$store")" = 0:700 ] || exit 1
+    private "$store/host"
+    private "$store/host.pub"
+    pub=$(keygen -y -P '' -f "$store/host" </dev/null)
+    [ "$pub" = "$(cat "$store/host.pub")" ]
+    token=$(echo "$pub" | busybox awk '{print $2}')
+    valid "$token" || exit 1
+    echo "BODY $token"
+}
+run() {
+    case "$1" in
+        create)
+            [ -z "$2$3" ] || exit 1
+            # mkdir is the one-time reservation. Never replace damaged state.
+            mkdir -m 700 "$store"
+            keygen -q -t ed25519 -C body -N '' -f "$store/host" </dev/null
+            busybox chmod 600 "$store/host.pub"
+            busybox sync
+            body
+            return ;;
+        wifi) /bin/wifi; return ;;
+        status) /bin/wifi status; return ;;
+        stop) /run/ssh-access stop; return ;;
+    esac
+    body
+    case "$1" in
+        list)
+            for file in "$store"/head-*; do
+                [ -e "$file" ] || continue
+                private "$file"
+                printf 'HEAD %s ' "${file##*/head-}"
+                keygen -lf "$file"
+            done
+            return ;;
+        add|start|revoke) ;;
+        *) exit 1 ;;
+    esac
+    name=$2
+    case "$name" in ''|*[!a-z0-9_-]*) exit 1;; esac
+    [ "${#name}" -le 32 ]
+    file=$store/head-$name
+    case "$1" in
+        add)
+            valid "$3" || exit 1
+            [ "$token" != "$3" ]
+            [ ! -e "$file" ] && [ ! -L "$file" ] || exit 1
+            tmp=$(busybox mktemp "$store/.pending.XXXXXX")
+            trap 'busybox rm -f "$tmp"' EXIT
+            echo "ssh-ed25519 $3" >"$tmp"
+            keygen -lf "$tmp"
+            for other in "$store"/head-*; do
+                [ -e "$other" ] || continue
+                private "$other"
+                [ "$(cat "$other")" != "$(cat "$tmp")" ]
+            done
+            busybox sync
+            busybox mv "$tmp" "$file"
+            busybox sync
+            echo "ENROLLED $name" ;;
+        revoke)
+            private "$file"
+            /run/ssh-access stop
+            busybox rm "$file"
+            busybox sync
+            echo "REVOKED $name" ;;
+        start)
+            private "$file"
+            read -r kind key rest <"$file"
+            [ "$kind" = ssh-ed25519 ] && valid "$key" && [ -z "$rest" ] || exit 1
+            [ "$(cat "$file")" = "ssh-ed25519 $key" ]
+            printf '%s\n' "$3" | busybox awk -F. 'NF!=4 {exit 1}
+                {for(i=1;i<=4;i++) if ($i!~/^(0|[1-9][0-9]?[0-9]?)$/ || $i>255) exit 1}
+                !($1==10 || ($1==192 && $2==168) || ($1==172 && $2>=16 && $2<=31)) {exit 1}'
+            ip=$(busybox ip -4 -o addr show dev wlan0 | busybox awk '{split($4,a,"/");print a[1]}')
+            [ -n "$ip" ] && [ "$ip" != "$3" ] || exit 1
+            /run/ssh-access serve "$ip" "$3" "$file"
+            echo "ONLINE $ip" ;;
+    esac
+}
+echo 'create | list | add NAME KEY | revoke NAME | wifi | status | start NAME HEAD_IP | stop | exit'
+while printf 'heads> ' && read -r -t 120 action label arg extra; do
+    case "$action" in exit) exit 0;; '') continue;; esac
+    [ -z "$extra" ] || { echo REFUSED; continue; }
+    # A fresh shell keeps errexit active even when the console handles failure.
+    set +e
+    (set -e; run "$action" "$label" "$arg")
+    rc=$?
+    set -e
+    [ "$rc" = 0 ] || echo REFUSED
+done

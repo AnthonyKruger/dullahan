@@ -1,0 +1,100 @@
+#!/bin/sh
+# Trusted USB enrolment and lifecycle of the optional Debian environment.
+set -eu
+export PATH=/bin
+umask 077
+base=/srv/.server
+kit=$base/kit
+runtime=/run/server
+fw() {
+    XTABLES_LIBDIR=/run/fw /run/net/ld-linux-aarch64.so.1 --library-path /run/net:/run/fw \
+        /run/fw/xtables-legacy-multi iptables "$@"
+}
+alive() {
+    [ -s "$runtime/runner" ] && read -r runner <"$runtime/runner" &&
+        [ "$(busybox readlink "/proc/$runner/exe")" = /bin/busybox ] &&
+        busybox grep -aq '/bin/server-launch' "/proc/$runner/cmdline"
+}
+stop() {
+    if alive; then
+        for proc in /proc/[0-9]*; do
+            [ -f "$proc/status" ] || continue
+            parent=$(busybox awk '/^PPid:/{print $2}' "$proc/status" 2>/dev/null) || continue
+            if [ "$parent" = "$runner" ]; then
+                kill -TERM "${proc##*/}" 2>/dev/null || :
+            fi
+        done
+        for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            alive || break
+            sleep 1
+        done
+        if alive; then echo 'Server still running'; exit 1; fi
+    fi
+    if [ -e "$runtime/runner" ]; then
+        if fw -L DULL_SERVICES -n >/dev/null 2>&1; then fw -F DULL_SERVICES; fi
+        busybox rm -f "$runtime/runner" "$runtime/address"
+    fi
+}
+case "$1" in
+    server-install)
+        [ ! -e "$base" ] && [ ! -L "$base" ]
+        count=${2%%,*}
+        hash=${2#*,}
+        case "$hash" in *[!0-9a-f]*) exit 1;; esac
+        [ "${#hash}" = 64 ]
+        case "$count" in ''|*[!0-9]*) exit 1;; esac
+        [ "$count" -gt 0 ] && [ "$count" -le 8192 ]
+        [ "$(busybox df -k /srv | busybox awk 'END{print $4}')" -gt 1048576 ]
+        tmp=$(busybox mktemp -d /srv/.incoming.XXXXXX)
+        mode=$(stty -g)
+        trap 'stty "$mode"; busybox rm -rf "$tmp"' EXIT
+        stty raw -echo
+        echo UPLOAD
+        busybox timeout 600 busybox dd iflag=fullblock bs=65536 count="$count" of="$tmp/bundle" status=none
+        stty "$mode"
+        [ "$(busybox stat -c %s "$tmp/bundle")" = "$((count*65536))" ]
+        actual=$(busybox sha256sum "$tmp/bundle")
+        [ "${actual%% *}" = "$hash" ]
+        busybox tar xpf "$tmp/bundle" -C "$tmp"
+        [ "$(busybox awk '{print $2}' "$tmp/kit/head.pub")" = "$(cat /run/paired-head)" ]
+        /bin/server-install "$tmp/debian.tar" "$(cat "$tmp/digest")" "$tmp/kit"
+        echo 'Installed. LAN access is off.' ;;
+    server-status)
+        if [ -f "$base/ready" ]; then echo installed=yes; else echo installed=no; fi
+        if [ -f "$base/enabled" ]; then echo enabled=yes; else echo enabled=no; fi
+        if alive; then echo running=yes
+        else
+            echo running=no
+            if [ -s "$runtime/log" ]; then busybox tail -c 2048 "$runtime/log"; fi
+        fi ;;
+    server-off|pause|tick|server-on)
+        [ -f "$base/ready" ] || exit 0
+        busybox mkdir -p "$runtime"
+        mkdir "$runtime/lock" || exit 1
+        trap 'busybox rmdir "$runtime/lock"' EXIT
+        case "$1" in
+            server-off) busybox rm -f "$base/enabled"; stop; exit 0 ;;
+            pause) stop; exit 0 ;;
+        esac
+        [ "$(cat "$base/owner")" = "$(cat /run/paired-head)" ] || { stop; exit 1; }
+        if [ "$1" = server-on ]; then
+            case "$2" in ''|*[!0-9.]*) exit 1;; esac
+            [ -f /run/wifi/managed ] && [ -s /srv/.network/profile ]
+            read -r owner ssid rest </srv/.network/profile
+            printf '%s %s\n' "$2" "$ssid" >"$base/.new"
+            busybox mv "$base/.new" "$base/enabled"
+        fi
+        [ -f "$base/enabled" ] || exit 0
+        read -r head saved <"$base/enabled"
+        read -r owner ssid rest </srv/.network/profile
+        [ "$saved" = "$ssid" ] && [ "$owner" = "$(cat /run/paired-head)" ] || { stop; exit 1; }
+        local_ip=$(busybox ip -4 -o addr show dev wlan0 | busybox awk '{print $4}')
+        [ -n "$local_ip" ] || { stop; exit 1; }
+        if alive && [ "$(cat "$runtime/address")" = "$local_ip $head" ]; then exit 0; fi
+        stop
+        printf '%s %s\n' "$local_ip" "$head" >"$runtime/address"
+        busybox setsid /bin/busybox unshare -mpf /bin/server-launch "$kit" wlan0 "$head" \
+            </dev/null >"$runtime/log" 2>&1 &
+        echo "$!" >"$runtime/runner" ;;
+    *) exit 1 ;;
+esac

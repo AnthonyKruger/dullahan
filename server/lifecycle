@@ -1,0 +1,58 @@
+    server-off|pause|isolate|tick|server-on)
+        [ -f "$base/ready" ] || exit 0
+        lock
+        case "$1" in
+            server-off) stop; busybox rm -f "$base/enabled"; resume; exit 0 ;;
+            pause) stop; resume; exit 0 ;;
+            isolate) isolate all || stop; exit 0 ;;
+        esac
+        select_kit
+        owned "$kit" || { stop; resume; exit 1; }
+        local_ip=$(busybox ip -4 -o addr show dev wlan0 | busybox awk '{print $4}')
+        [ -n "$local_ip" ] || { isolate all || stop; exit 1; }
+        read -r owner ssid rest </srv/.network/profile
+        if [ "$1" = server-on ]; then
+            case "$2" in ''|*[!0-9.]*) exit 1;; esac
+            [ -f /run/wifi/managed ] && [ "$owner" = "$(cat /run/paired-head)" ]
+            same_lan "$local_ip" "$local_ip" "$2" || exit 1
+            if [ -s "$kit/admin.pub" ] && alive; then
+                read -r prior allowed <"$runtime/address"
+                if same_lan "$prior" "$local_ip" "$2"; then
+                    move_head "$2" "${local_ip%/*}"
+                fi
+            fi
+            printf '%s %s %s\n' "$2" "$ssid" "$local_ip" >"$base/.new"
+            busybox mv "$base/.new" "$base/enabled"
+        fi
+        [ -f "$base/enabled" ] || exit 0
+        read -r head saved approved <"$base/enabled"
+        [ "$saved" = "$ssid" ] && [ "$owner" = "$(cat /run/paired-head)" ] || { stop; resume; exit 1; }
+        if [ -s "$kit/admin.pub" ] && ! same_lan "$approved" "$local_ip" "$head"; then
+            isolate server || stop
+            exit 0
+        fi
+        if alive; then
+            if [ "$(cat "$runtime/address")" = "$local_ip $head" ]; then
+                resume
+                exit 0
+            fi
+            if [ -s "$kit/admin.pub" ]; then
+                read -r prior allowed <"$runtime/address"
+                if [ "$allowed" = "$head" ] && same_lan "$prior" "$local_ip" "$head"; then
+                    echo "$local_ip $head" >"$runtime/address"
+                    resume
+                    exit 0
+                fi
+            fi
+            # Legacy managers bind one IP. Never restart local work just
+            # because DHCP changed. An explicit server-on authorizes rebind.
+            if [ "$1" = tick ]; then isolate server || stop; exit 0; fi
+        fi
+        stop
+        resume
+        printf '%s %s\n' "$local_ip" "$head" >"$runtime/address"
+        busybox setsid /bin/busybox unshare -mpf /bin/server-launch "$kit" wlan0 "$head" \
+            </dev/null >"$runtime/log" 2>&1 &
+        echo "$!" >"$runtime/runner" ;;
+    *) exit 1 ;;
+esac

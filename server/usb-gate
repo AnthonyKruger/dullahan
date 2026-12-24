@@ -1,0 +1,11 @@
+# Sourced only by the signed, unlocked server gate after Head verification.
+case "$action" in
+    server-install|server-update|server-adopt|server-rollback|server-on|server-off|server-status)
+        [ "$role" = server ]
+        [ "$public" = "$(cat /run/paired-head)" ]
+        [ "$digest" = - ]
+        auth='0 0 -'
+        save
+        /bin/server-control "$action" "$arg"
+        exit 0 ;;
+esac

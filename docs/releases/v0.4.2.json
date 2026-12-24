@@ -1,0 +1,24 @@
+{
+  "device": "Armor 8 Pro RH3 V3.05",
+  "status": "named admin candidate",
+  "stock": {
+    "boot_a.img": "d43df845e65b680f7bceaa677b66f4c7e5c39d3dd90099c2a9016b20081a4623",
+    "dtbo_a.img": "0612f0b6e635f4715fda1b1a26435ad2275ef54b68fa15e4280654d1b893142a"
+  },
+  "system_source": "v0.3",
+  "capacity": 33554432,
+  "artifacts": {
+    "system.img": {
+      "bytes": 67108864,
+      "sha256": "69064de42dfd11d9e058387576c2639e868c9d580c2380aa22ee66d19abf3925"
+    },
+    "dullahan-v0.4.2-rh3-boot.img": {
+      "bytes": 15851520,
+      "sha256": "892d4df9392bf57fbba26a434d22cc630f871aaaab97d9cf830cfba9ec518688"
+    },
+    "dullahan-v0.4.2-rh3-recovery.img": {
+      "bytes": 15810560,
+      "sha256": "37ad3ce0a4d1b8889981fc8d3e1d60495b85d0effba1553f4f14ba945d371b9d"
+    }
+  }
+}

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Start or resume an isolated local ARM64 Body for the desktop console."""
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import serverctl
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--name", default="atlas")
+    parser.add_argument("--port", default=12223, type=int)
+    args = parser.parse_args()
+    if not args.name.isascii() or not args.name.isalnum():
+        parser.error("Use letters and digits only.")
+    os.chdir(ROOT)
+    os.umask(0o077)
+    home = ROOT / "build/server"
+    vm = home / ("vm-" + args.name)
+    for artifact in ("manager", "debian.tar", "debian.sha256", "../v0.21/boot/ramdisk"):
+        if not (home / artifact).is_file():
+            parser.error("Build the development kit first. See docs/v0.21.md.")
+    mode = "run" if vm.exists() else "new"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "tests/server_vm.py",
+            mode,
+            "--name",
+            args.name,
+            "--port",
+            str(args.port),
+        ],
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+    def output():
+        for line in proc.stdout:
+            print(line.decode(errors="replace").rstrip(), flush=True)
+
+    thread = threading.Thread(target=output, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise SystemExit("VM exited before the server was ready.")
+            if (vm / "profile/endpoint.json").is_file():
+                try:
+                    result = serverctl.Client(vm / "profile").request(
+                        "dashboard", timeout=5
+                    )
+                    if not result.get("error"):
+                        break
+                except OSError:
+                    pass
+            time.sleep(1)
+        else:
+            raise SystemExit("The lab manager did not become ready.")
+        return subprocess.call([sys.executable, "host/console.py", vm / "profile"])
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=40)
+        thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

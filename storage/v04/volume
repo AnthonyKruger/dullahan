@@ -1,0 +1,85 @@
+#!/bin/sh
+# No provisioning or repair. Reject unknown layouts before asking for a key.
+set -eu
+export PATH=/bin
+umask 077
+action=$1
+case "$action" in
+    boot) [ "$(cat /etc/role)" = boot ] ;;
+    inspect) ;;
+    *) exit 1 ;;
+esac
+disk=$(cat /etc/disk)
+actual=$(/bin/layout "/sys/block/$disk" "$disk")
+[ "$actual" = "$(cat /etc/rh3-layout)" ]
+part=/sys/block/$disk/${disk}50
+[ -z "$(ls "$part/holders")" ]
+id=$(cat "$part/dev")
+if busybox grep -q " $id " /proc/self/mountinfo; then exit 1; fi
+[ ! -e /dev/mapper/dullahan ]
+[ ! -e /dev/userdata ]
+mknod -m 600 /dev/userdata b "${id%:*}" "${id#*:}"
+trap 'busybox rm -f /dev/userdata' EXIT
+[ "$(busybox blockdev --getsize64 /dev/userdata)" = 120465620992 ]
+if ! cryptsetup isLuks --type luks2 /dev/userdata; then
+    echo 'No LUKS2 volume. Leaving storage untouched.'
+    exit 1
+fi
+mkdir -p /dev/mapper /run/cryptsetup
+if [ ! -c /dev/mapper/control ]; then
+    IFS=: read -r major minor < /sys/class/misc/device-mapper/dev
+    mknod -m 600 /dev/mapper/control c "$major" "$minor"
+fi
+opened=0
+cleanup() {
+    set +e
+    for dir in /newroot/srv /newroot /overlay /lower; do busybox umount "$dir" 2>/dev/null; done
+    for name in upper-loop system-loop; do
+        if [ -b /dev/$name ]; then
+            busybox losetup -d /dev/$name 2>/dev/null
+            busybox rm -f /dev/$name
+        fi
+    done
+    busybox umount /scratch 2>/dev/null
+    busybox umount /data 2>/dev/null
+    if [ "$opened" = 1 ]; then cryptsetup close dullahan; fi
+    busybox rm -f /dev/userdata
+}
+trap cleanup EXIT
+# Let cryptsetup handle hidden terminal input. Never put a secret in argv.
+mode=
+[ "$action" != inspect ] || mode=--readonly
+cryptsetup open $mode --tries 1 --type luks2 /dev/userdata dullahan
+opened=1
+dev=/dev/mapper/dullahan
+if [ "$action" = inspect ]; then [ "$(busybox blockdev --getro "$dev")" = 1 ]; fi
+mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$dev" /data
+[ -f /data/ready ] && [ ! -L /data/ready ] && [ "$(cat /data/ready)" = v0.4 ]
+[ -d /data/state ] && [ ! -L /data/state ]
+[ -f /data/system.img ] && [ ! -L /data/system.img ]
+[ "$(busybox stat -c %s /data/system.img)" = 67108864 ]
+busybox sha256sum -c /etc/system.sha256
+busybox umount /data
+if [ "$action" = inspect ]; then
+    /bin/e2fsck -fn "$dev"
+    echo 'Read-only inspection passed.'
+    exit 0
+fi
+# Require a clean filesystem rather than repairing a damaged volume on boot.
+/bin/e2fsck -n "$dev"
+[ "$(busybox blockdev --getro "$dev")" = 0 ]
+mount -t ext4 -o rw,nodev,nosuid,noexec "$dev" /data
+busybox sha256sum -c /etc/system.sha256
+[ "$(cat /sys/block/loop2/size)" = 0 ]
+IFS=: read -r major minor </sys/block/loop2/dev
+[ "$major" = 7 ]
+mknod -m 600 /dev/system-loop b "$major" "$minor"
+busybox losetup -r /dev/system-loop /data/system.img
+[ "$(cat /sys/block/loop2/loop/backing_file)" = /data/system.img ]
+mount -t ext4 -o ro,noload,nosuid /dev/system-loop /lower
+[ "$(cat /lower/etc/dullahan-version)" = v0.4 ]
+/bin/upper
+mount --bind /data/state /newroot/srv
+busybox grep -q ' /newroot/srv ext4 rw,' /proc/mounts
+echo 'Verified system and mounted persistent state.'
+trap - EXIT

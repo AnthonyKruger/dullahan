@@ -1,0 +1,49 @@
+# Sourced only by server-control while holding the lifecycle lock.
+# Keep the original service subnet. New prefixes still require USB approval.
+same_lan() {
+    busybox awk -v a="$1" -v b="$2" -v h="$3" '
+    function ip(s, n,v,j,x) {
+        n=split(s,v,"[.]")
+        if(n!=4) exit 1
+        for(j=1;j<=4;j++) {
+            if(v[j]!~/^[0-9]+$/ || v[j]>255) exit 1
+            x=x*256+v[j]
+        }
+        return x
+    }
+    BEGIN {
+        if(split(a,l,"/")!=2 || split(b,r,"/")!=2 || l[2]!=r[2] ||
+           l[2]!~/^[0-9]+$/ || l[2]<8 || l[2]>30) exit 1
+        size=1
+        for(k=l[2];k<32;k++) size*=2
+        if(!((l[1]~/^10[.]/) || (l[1]~/^192[.]168[.]/ && l[2]>=16) ||
+             (l[1]~/^172[.](1[6-9]|2[0-9]|3[01])[.]/ && l[2]>=12))) exit 1
+        net=int(ip(l[1])/size)
+        if(net!=int(ip(r[1])/size) || net!=int(ip(h)/size) || h==r[1]) exit 1
+    }'
+}
+
+# Called by the authenticated D9 MOVE handler, never by a LAN packet directly.
+move_head() {
+    [ -f "$base/enabled" ] || return 0
+    select_kit
+    [ -s "$kit/admin.pub" ] || return 0
+    owned "$kit" || return 1
+    read -r old saved approved <"$base/enabled"
+    read -r owner ssid rest </srv/.network/profile
+    [ "$saved" = "$ssid" ] && [ "$owner" = "$(cat /run/paired-head)" ] || return 1
+    [ "$old" != "$1" ] || return 0
+    local_ip=$(busybox ip -4 -o addr show dev wlan0 | busybox awk '{print $4}')
+    [ "$2" = "${local_ip%/*}" ] || return 1
+    # A different subnet must not widen Debian access or block boot SSH.
+    same_lan "$approved" "$local_ip" "$1" || return 0
+    if alive; then
+        read -r prior allowed <"$runtime/address"
+        [ "$allowed" = "$old" ] && same_lan "$prior" "$local_ip" "$1" || return 0
+        remove_rule DULL_SERVICES -i wlan0 -s "$old/32" -p tcp --dport 2223 -j ACCEPT || return 1
+        ensure_rule -A DULL_SERVICES -i wlan0 -s "$1/32" -p tcp --dport 2223 -j ACCEPT || return 1
+        echo "$local_ip $1" >"$runtime/address"
+    fi
+    printf '%s %s %s\n' "$1" "$ssid" "$approved" >"$base/.new"
+    busybox mv "$base/.new" "$base/enabled"
+}

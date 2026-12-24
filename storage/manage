@@ -1,0 +1,203 @@
+#!/bin/sh
+# Disposable migration lab only. No user-supplied block device paths.
+set -eu
+umask 077
+die() { echo "REFUSED $*" >&2; exit 1; }
+case " $(cat /proc/cmdline) " in *" lab="*) ;; *) die environment ;; esac
+for disk in /sys/block/vd?; do
+    case "$(cat "$disk/serial")" in
+        lab-main) main=${disk##*/} ;;
+        lab-external) external=${disk##*/} ;;
+        *) die serial ;;
+    esac
+done
+[ "$(cat /sys/block/"$external"/size)" = 524288 ] || die backup-size
+actual=$(/bin/layout "/sys/block/$main" "$main") || die inventory
+[ "$actual" = "$(cat /etc/rh3-layout)" ] || die layout
+target=/dev/${main}50
+backup=/dev/$external
+for dev in "$target" "$backup"; do
+    [ -b "$dev" ] && [ "$(blockdev --getro "$dev")" = 0 ] || die device
+    [ -z "$(ls /sys/class/block/"${dev##*/}"/holders)" ] || die holder
+    id=$(cat /sys/class/block/"${dev##*/}"/dev)
+    if grep -q " $id " /proc/self/mountinfo; then die mounted; fi
+done
+# Random 64-byte VM keys. These low test costs must never be used for passwords.
+format_luks() {
+    cryptsetup luksFormat --batch-mode --type luks2 --sector-size 4096 \
+        --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file "/etc/$2" "$1"
+}
+unlock() {
+    cryptsetup open --type luks2 --key-file "/etc/$2" "$1" "$2"
+    [ -b "/dev/mapper/$2" ] || die mapping
+}
+format_fs() {
+    /bin/mke2fs -q -t ext4 -b 4096 -m 1 -i 262144 -J size=16 \
+        -E nodiscard,lazy_itable_init=1 -L "dull-$1" "/dev/mapper/$1"
+}
+attach() {
+    mount -t ext4 -o "${3:-rw},nodev,nosuid,noexec,noinit_itable" "/dev/mapper/$1" "$2"
+}
+finish() {
+    sync
+    umount "$2"
+    cryptsetup close "$1"
+}
+install_root() {
+    cmp /etc/os.gz /data/os.gz || die image
+    if [ -f /etc/v04-lab ]; then
+        gzip -dc /data/os.gz > /data/system.img
+        sync
+        echo v0.4 > /data/ready.new
+        sync
+        mv /data/ready.new /data/ready
+        sync
+        return
+    fi
+    [ ! -e /data/system ] || die existing
+    mkdir /data/system
+    (cd /data/system; gzip -dc ../os.gz | cpio -idmu)
+    [ "$(cat /data/system/etc/dullahan-version)" = v0.3 ] || die version
+    mkdir /data/system/srv /data/system/vm-modules
+    # VM-only instrumentation. The product init stays byte-identical.
+    cp /etc/smoke-init /etc/test-network /data/system/
+    touch /data/system/vm-modules/load-order
+    sync
+    echo v0.3 > /data/ready.new
+    sync
+    mv /data/ready.new /data/ready
+    sync
+}
+boot() {
+    unlock "$target" primary
+    attach primary /data
+    [ "$(cat /data/ready)" = v0.3 ] || die incomplete
+    [ ! -e /data/system/run/charge.status ] || die runtime-leak
+    check_state
+    mkdir /newroot /lower /overlay
+    mount --bind /data/system /lower
+    mount -o remount,bind,ro,exec,dev,nosuid /lower
+    grep ' /lower ext4 ro,' /proc/mounts || die root
+    mount -t tmpfs -o mode=0700 tmpfs /overlay
+    mkdir /overlay/upper /overlay/work
+    mount -t overlay -o lowerdir=/lower,upperdir=/overlay/upper,workdir=/overlay/work,nosuid overlay /newroot
+    mount --bind /data/state /newroot/srv
+    echo EXT4_ROOT
+    umount -l /overlay
+    umount -l /lower
+    umount /data
+    umount /sys
+    umount /proc
+    umount -l /dev
+    exec /bin/busybox switch_root /newroot /smoke-init
+}
+cut() {
+    echo LAB_CUT
+    sleep 150
+    die missed-cut
+}
+check_state() {
+    (cd /data/state; sha256sum -c files.sha256)
+    [ "$(stat -c %a /data/state/config/user)" = 600 ] || die permissions
+    sha256sum /data/state/files.sha256 | sed 's/ .*//;s/^/STATE=/'
+}
+snapshot() {
+    unlock "$target" primary
+    attach primary /data
+    check_state
+    mount -o remount,ro /data
+    unlock "$backup" backup
+    attach backup /vault
+    if [ "$1" = cut-backup ]; then
+        tar -cf /vault/archive.new -C /data state
+        sync
+        cut
+    fi
+    tar -cf /vault/archive.new -C /data state os.gz
+    sync
+    tar -tf /vault/archive.new >/dev/null
+    mv /vault/archive.new /vault/archive
+    sync
+    sha256sum /vault/archive | sed 's/ .*//;s/^/ARCHIVE=/'
+    finish backup /vault
+    finish primary /data
+}
+verify_backup() {
+    unlock "$backup" backup
+    attach backup /vault
+    mount -o remount,ro /vault
+    [ "${#pin}" = 64 ] && echo "$pin  /vault/archive" | sha256sum -c - || die backup-digest
+    tar -tf /vault/archive >/dev/null || die backup-format
+}
+restore() {
+    verify_backup
+    format_luks "$target" primary
+    unlock "$target" primary
+    format_fs primary
+    attach primary /data
+    if [ "$1" = cut-restore ]; then
+        tar -xf /vault/archive -C /data state
+        sync
+        cut
+    fi
+    tar -xpf /vault/archive -C /data
+    check_state
+    install_root
+    finish primary /data
+    finish backup /vault
+}
+case "$1" in
+    cut-format)
+        format_luks "$target" primary
+        sync
+        cut ;;
+    unformatted)
+        unlock "$target" primary
+        if attach primary /data; then die unexpected-mount; fi
+        cryptsetup close primary ;;
+    incomplete)
+        unlock "$target" primary
+        attach primary /data
+        [ ! -e /data/ready ] && [ -s /data/state/cloud/sample ] || die publication
+        finish primary /data
+        echo INCOMPLETE ;;
+    prepare)
+        format_luks "$backup" backup
+        unlock "$backup" backup
+        format_fs backup
+        attach backup /vault
+        finish backup /vault
+        format_luks "$target" primary
+        unlock "$target" primary
+        format_fs primary
+        attach primary /data
+        mkdir -p /data/state/cloud /data/state/config
+        cp /etc/os.gz /data/os.gz
+        dd if=/dev/urandom of=/data/state/cloud/sample bs=1M count=2
+        echo test-account > /data/state/config/user
+        (cd /data/state; sha256sum cloud/sample config/user > files.sha256)
+        install_root
+        finish primary /data ;;
+    boot|restored) boot ;;
+    snapshot|cut-backup) snapshot "$1" ;;
+    check-backup) verify_backup; finish backup /vault ;;
+    wrong-key)
+        if cryptsetup open --type luks2 --key-file /etc/invalid "$target" wrong; then die key; fi
+        [ ! -e /dev/mapper/wrong ] || die mapped
+        cryptsetup open --type luks2 --test-passphrase --key-file /etc/primary "$target" ;;
+    damage-backup)
+        unlock "$backup" backup
+        attach backup /vault
+        truncate -s 1048576 /vault/archive
+        finish backup /vault ;;
+    corrupt)
+        verify_backup
+        finish backup /vault
+        unlock "$target" primary
+        /bin/e2fsck -fn /dev/mapper/primary
+        dd if=/dev/zero of=/dev/mapper/primary bs=4096 count=1 conv=fsync
+        if attach primary /data; then die unexpected-mount; fi
+        cryptsetup close primary ;;
+    restore|cut-restore) restore "$1" ;;
+    *) die action ;;
+esac

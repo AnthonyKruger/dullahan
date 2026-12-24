@@ -1,0 +1,120 @@
+#!/bin/sh
+# RH3 lab trial. Keep supplicant configuration in private RAM.
+set -efu
+export PATH=/bin LC_ALL=C
+umask 077
+d=/run/wifi
+net() {
+    tool=$1
+    shift
+    /run/net/ld-linux-aarch64.so.1 --library-path /run/net "/run/net/$tool" "$@"
+}
+cli() { net wpa_cli -p "$d/ctrl" -i wlan0 "$@"; }
+status() {
+    if [ -S "$d/ctrl/wlan0" ]; then
+        cli status | busybox grep -E '^(wpa_state|freq|key_mgmt|ip_address)='
+    else
+        echo Disconnected
+    fi
+    [ ! -e /sys/class/net/wlan0 ] || busybox ip -4 -o addr show dev wlan0
+}
+disconnect() {
+    busybox rm -f "$d/enabled"
+    if [ -s "$d/dhcp.pid" ]; then
+        pid=$(cat "$d/dhcp.pid")
+        case "$pid" in ''|*[!0-9]*) exit 1;; esac
+        if [ -e "/proc/$pid/cmdline" ] && busybox grep -q /run/wifi/lease "/proc/$pid/cmdline"; then
+            kill "$pid"
+            sleep 1
+        fi
+        busybox rm -f "$d/dhcp.pid"
+    fi
+    if [ -S "$d/ctrl/wlan0" ]; then
+        cli terminate >/dev/null 2>&1 || :
+        sleep 1
+        if [ -S "$d/ctrl/wlan0" ] && ! busybox pidof wpa_supplicant >/dev/null; then
+            busybox rm -f "$d/ctrl/wlan0"
+        fi
+    fi
+    interface=wlan0 "$d/lease" deconfig
+}
+scan() {
+    net iw dev wlan0 scan passive >"$d/scan"
+    busybox awk -f "$d/list.awk" "$d/scan" | busybox sort -nr >"$d/list"
+    busybox rm -f "$d/scan"
+    [ -s "$d/list" ] || { echo 'No compatible 2.4 GHz WPA2 networks found.'; return 1; }
+    busybox awk -F '\t' '{printf "%2d  %4d dBm  %s\n",NR,$1,$3}' "$d/list"
+}
+case "${1:-connect}" in
+    status) status; [ ! -r /run/wifi-watch.status ] || cat /run/wifi-watch.status; exit;;
+    disconnect) disconnect; echo Disconnected; exit;;
+    list) scan; exit;;
+    connect) [ -t 0 ] || exit 1 ;;
+    restore) [ -x /bin/network ] || exit 1 ;;
+    *) echo 'Usage: wifi [list|connect|status|disconnect]'; exit 2;;
+esac
+[ ! -S "$d/ctrl/wlan0" ] || { echo 'Run wifi disconnect first.'; exit 1; }
+[ ! -s "$d/dhcp.pid" ] || { echo 'Run wifi disconnect first.'; exit 1; }
+[ -z "$(busybox ip route show default)" ] || { echo 'An uplink already exists.'; exit 1; }
+busybox mkdir "$d/connecting" || exit 1
+cleanup() {
+    if [ -n "${saved:-}" ]; then stty "$saved"; fi
+    busybox rm -f "$d/key.conf" "$d/list" "$d/scan"
+    busybox rmdir "$d/connecting"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+if [ "${1:-connect}" = restore ]; then
+    # Private pipe from the post-unlock manager. Only accept hex fields.
+    read -r hex key extra
+    [ -z "$extra" ] && [ "${#key}" = 64 ] && [ "${#hex}" -ge 2 ] &&
+        [ "${#hex}" -le 64 ] && [ $((${#hex}%2)) = 0 ] || exit 2
+    case "$hex$key" in *[!0-9a-f]*) exit 2;; esac
+else
+    scan
+    printf 'Network number (Enter cancels): '
+    IFS= read -r n
+    case "$n" in '') exit 0;; *[!0-9]*) exit 2;; esac
+    ssid=$(busybox awk -F '\t' -v n="$n" 'NR==n {print $3}' "$d/list")
+    [ -n "$ssid" ] || { echo 'Invalid selection.'; exit 2; }
+    hex=$(printf '%s' "$ssid" | busybox od -An -tx1 | busybox tr -d ' \n')
+    saved=$(stty -g)
+    stty -echo
+    printf 'WPA2 password (hidden): '
+    IFS= read -r pass
+    stty "$saved"
+    saved=''
+    printf '\n'
+    case "$pass" in *[!\ -~]*) echo 'Use printable ASCII.'; exit 2;; esac
+    [ "${#pass}" -ge 8 ] && [ "${#pass}" -le 63 ] || { echo 'Expected 8 to 63 characters.'; exit 2; }
+    key="\"$pass\""
+    unset pass
+fi
+{
+    printf 'ctrl_interface=%s/ctrl\ncountry=ZA\nnetwork={\n ssid=%s\n' "$d" "$hex"
+    printf ' key_mgmt=WPA-PSK\n proto=RSN\n pairwise=CCMP\n psk=%s\n' "$key"
+    printf ' scan_freq=2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462\n}\n'
+} >"$d/key.conf"
+unset key
+net wpa_supplicant -B -i wlan0 -D nl80211 -c "$d/key.conf" >/dev/null 2>&1 ||
+    { echo 'Supplicant startup failed.'; exit 1; }
+busybox rm -f "$d/key.conf"
+echo 'Associating...'
+for i in $(busybox seq 1 25); do
+    if cli status 2>/dev/null | busybox grep -qx wpa_state=COMPLETED; then
+        echo 'Requesting IPv4 lease...'
+        if busybox udhcpc -n -i wlan0 -s "$d/lease" -p "$d/dhcp.pid" -t 4 -T 3 >/dev/null 2>&1 &&
+            busybox ip -4 addr show dev wlan0 | busybox grep -q 'inet '; then
+            : >"$d/enabled"
+            status
+            exit 0
+        fi
+        echo 'Associated but DHCP failed.'
+        disconnect
+        exit 1
+    fi
+    sleep 1
+done
+echo 'Association timed out. Check the password, signal and WPA2 support.'
+disconnect
+exit 1

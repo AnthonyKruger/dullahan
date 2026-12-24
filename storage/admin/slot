@@ -1,0 +1,22 @@
+#!/bin/sh
+# Only reached after the installed system authenticates its USB administrator.
+set -eu
+export PATH=/bin
+umask 077
+/bin/check
+[ "$(cat /sys/block/sdc/sdc3/dev)" = 8:35 ]
+[ -z "$(ls /sys/block/sdc/sdc3/holders)" ]
+busybox awk '$3=="8:35" {bad=1} END {exit (bad || !NR)}' /proc/self/mountinfo
+[ -e /dev/rh3-para ] || mknod -m 600 /dev/rh3-para b 8 35
+/bin/control status
+[ "$1" = confirm ] || exit 0
+[ -c /dev/ttyGS0 ] && [ -n "$(cat /config/usb_gadget/rh3/UDC)" ] || exit 1
+busybox grep -q ' /srv ext4 rw,' /proc/mounts
+for svc in hwd thermal gauge charge; do busybox pidof "$svc" >/dev/null; done
+sample=$(/run/hwd status)
+echo "$sample" | busybox grep -q '^sample=recent '
+for zone in mtktscpu mtktsbattery mtktscharger mtktscharger2; do
+    echo "$sample" | busybox grep -Eq "^$zone mC=[0-9]+ mode=enabled"
+done
+/bin/control confirm
+/bin/control status

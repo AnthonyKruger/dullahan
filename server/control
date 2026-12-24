@@ -1,0 +1,277 @@
+#!/bin/sh
+# Trusted USB enrolment and lifecycle of the optional Debian environment.
+set -eu
+export PATH=/bin
+umask 077
+base=/srv/.server
+runtime=/run/server
+fw() {
+    XTABLES_LIBDIR=/run/fw /run/net/ld-linux-aarch64.so.1 --library-path /run/net:/run/fw \
+        /run/fw/xtables-legacy-multi iptables -w 5 "$@"
+}
+alive() {
+    [ -s "$runtime/runner" ] && read -r runner <"$runtime/runner" &&
+        [ "$(busybox readlink "/proc/$runner/exe")" = /bin/busybox ] &&
+        busybox grep -aq '/bin/server-launch' "/proc/$runner/cmdline"
+}
+stop() {
+    if alive; then
+        for proc in /proc/[0-9]*; do
+            [ -f "$proc/status" ] || continue
+            parent=$(busybox awk '/^PPid:/{print $2}' "$proc/status" 2>/dev/null) || continue
+            if [ "$parent" = "$runner" ]; then
+                kill -TERM "${proc##*/}" 2>/dev/null || :
+            fi
+        done
+        for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            alive || break
+            sleep 1
+        done
+        if alive; then
+            for proc in /proc/[0-9]*; do
+                [ -f "$proc/status" ] || continue
+                parent=$(busybox awk '/^PPid:/{print $2}' "$proc/status" 2>/dev/null) || continue
+                if [ "$parent" = "$runner" ]; then
+                    kill -KILL "${proc##*/}" 2>/dev/null || :
+                fi
+            done
+            for n in 1 2 3; do
+                alive || break
+                sleep 1
+            done
+        fi
+        if alive; then echo 'Server still running'; exit 1; fi
+    fi
+    if [ -e "$runtime/runner" ]; then
+        if fw -L DULL_SERVICES -n >/dev/null 2>&1; then fw -F DULL_SERVICES; fi
+        busybox rm -f "$runtime/runner" "$runtime/address"
+    fi
+}
+# A negative check (1) is distinct from a lock timeout or invalid command.
+# These functions also run inside OR lists, where errexit cannot be relied on.
+ensure_rule() {
+    operation=$1
+    shift
+    fw -C "$@" 2>/dev/null && return 0
+    [ "$?" = 1 ] || return 1
+    fw "$operation" "$@"
+}
+remove_rule() {
+    while :; do
+        if fw -C "$@" 2>/dev/null; then
+            fw -D "$@" || return 1
+        else
+            [ "$?" = 1 ] || return 1
+            return 0
+        fi
+    done
+}
+# A jump check needs a resolvable target, even when the jump is absent.
+hold_chain() {
+    fw -S DULL_HOLD >/dev/null 2>&1 || fw -N DULL_HOLD
+}
+# Hold inbound IPv4 ahead of established flows. Never flush a live hold.
+# The marker is for recovery and reporting only. Reconcile on every tick.
+isolate() {
+    [ -e "$runtime/runner" ] || return 0
+    hold_chain || return 1
+    echo pending >"$runtime/isolated" || return 1
+    ensure_rule -A DULL_HOLD -j DROP || return 1
+    ensure_rule -I DULL_HOLD -p udp --sport 67 --dport 68 -j RETURN || return 1
+    # After DHCP changes, pass the Body ports to their normal source rules.
+    # Failed Wi-Fi samples must withdraw both exceptions, including duplicates.
+    for own in 'tcp --dport 2222' 'udp --dport 42222'; do
+        if [ "$1" = server ]; then
+            ensure_rule -I DULL_HOLD -p $own -j RETURN || return 1
+        else
+            remove_rule DULL_HOLD -p $own -j RETURN || return 1
+        fi
+    done
+    ensure_rule -I INPUT -i wlan0 -j DULL_HOLD || return 1
+    echo "$1" >"$runtime/isolated"
+}
+resume() {
+    if [ -f "$runtime/isolated" ]; then
+        # Keep the marker on error so a later healthy tick retries release.
+        hold_chain || return 1
+        remove_rule INPUT -i wlan0 -j DULL_HOLD || return 1
+        busybox rm -f "$runtime/isolated"
+    fi
+}
+lock() {
+    busybox mkdir -p "$runtime"
+    mkdir "$runtime/lock" || exit 1
+    trap 'busybox rmdir "$runtime/lock"' EXIT
+    trap 'exit 1' HUP INT TERM ALRM
+}
+valid_slot() {
+    case "$1" in kit|release-a|release-b|release-c) return 0;; *) return 1;; esac
+}
+select_kit() {
+    active=kit
+    previous=-
+    if [ -e "$base/selection" ]; then
+        read -r active previous extra <"$base/selection"
+        [ -z "$extra" ] && [ "$active" != "$previous" ] || exit 1
+        valid_slot "$active"
+        if [ "$previous" != - ]; then valid_slot "$previous"; fi
+    fi
+    kit=$base/$active
+}
+owned() {
+    [ -s "$1/head.pub" ] &&
+        [ "$(busybox awk '{print $2}' "$1/head.pub")" = "$(cat /run/paired-head)" ]
+}
+validate() {
+    for file in manager enter host head.pub body.key body.crt head.crt; do
+        [ -f "$1/$file" ] && [ ! -L "$1/$file" ] && [ -s "$1/$file" ] || exit 1
+    done
+    owned "$1"
+    busybox sh -n "$1/enter"
+}
+# The two names change in one rename. A failed write or interrupted upload
+# leaves the last active and rollback slots intact.
+select_release() {
+    validate "$base/$1"
+    printf '%s %s\n' "$1" "$2" >"$base/.selection"
+    busybox sync
+    busybox mv -f "$base/.selection" "$base/selection"
+    busybox sync
+}
+maintenance() {
+    [ -f "$base/ready" ] && [ ! -e "$base/enabled" ] && [ ! -e "$runtime/runner" ] || exit 1
+    select_kit
+    if [ "$1" = server-adopt ]; then
+        if owned "$kit"; then exit 1; fi
+    else
+        owned "$kit"
+    fi
+}
+deploy() {
+    if [ "$1" = server-update ]; then
+        # An upgrade never changes the SSH or TLS pairing.
+        for file in head.pub host head.crt body.key body.crt; do
+            busybox cp "$kit/$file" "$tmp/kit/$file"
+        done
+    fi
+    validate "$tmp/kit"
+    for slot in release-a release-b release-c; do
+        [ "$slot" != "$active" ] && [ "$slot" != "$previous" ] && break
+    done
+    busybox rm -rf "$base/$slot"
+    busybox mv "$tmp/kit" "$base/$slot"
+    if [ "$1" = server-adopt ]; then
+        # Never allow a rollback to a former owner's credentials.
+        select_release "$slot" -
+    else
+        select_release "$slot" "$active"
+    fi
+}
+case "$1" in
+    server-rollback)
+        lock
+        maintenance "$1"
+        [ "$previous" != - ]
+        select_release "$previous" "$active"
+        echo 'Previous manager selected. LAN access is off.' ;;
+    server-install|server-update|server-adopt)
+        if [ "$1" = server-install ]; then
+            [ ! -e "$base" ] && [ ! -L "$base" ] || exit 1
+            maximum=8192
+            space=1048576
+        else
+            maintenance "$1"
+            maximum=512
+            space=98304
+        fi
+        count=${2%%,*}
+        hash=${2#*,}
+        case "$hash" in *[!0-9a-f]*) exit 1;; esac
+        [ "${#hash}" = 64 ]
+        case "$count" in ''|*[!0-9]*) exit 1;; esac
+        [ "$count" -gt 0 ] && [ "$count" -le "$maximum" ] || exit 1
+        [ "$(busybox df -k /srv | busybox awk 'END{print $4}')" -gt "$space" ]
+        tmp=$(busybox mktemp -d /srv/.incoming.XXXXXX)
+        mode=$(stty -g)
+        trap 'stty "$mode"; busybox rm -rf "$tmp"' EXIT
+        stty raw -echo
+        echo UPLOAD
+        busybox timeout 600 busybox dd iflag=fullblock bs=65536 count="$count" of="$tmp/bundle" status=none
+        stty "$mode"
+        [ "$(busybox stat -c %s "$tmp/bundle")" = "$((count*65536))" ]
+        actual=$(busybox sha256sum "$tmp/bundle")
+        [ "${actual%% *}" = "$hash" ]
+        busybox tar xpf "$tmp/bundle" -C "$tmp"
+        if [ "$1" = server-install ]; then
+            validate "$tmp/kit"
+            /bin/server-install "$tmp/debian.tar" "$(cat "$tmp/digest")" "$tmp/kit"
+        else
+            # The USB gate serializes maintenance requests. Recheck under
+            # the lifecycle lock before committing any change.
+            (
+                lock
+                maintenance "$1"
+                deploy "$1"
+            )
+        fi
+        echo 'Installed. LAN access is off.' ;;
+    server-status)
+        echo body=v0.12
+        if [ -f "$base/ready" ]; then
+            echo installed=yes
+            select_kit
+            if owned "$kit"; then echo owner=paired; else echo owner=previous; fi
+            sum=$(busybox sha256sum "$kit/manager")
+            echo "manager_sha256=${sum%% *}"
+            cert=$(busybox sha256sum "$kit/head.crt")
+            echo "client_sha256=${cert%% *}"
+            if [ "$previous" != - ]; then echo rollback=yes; else echo rollback=no; fi
+        else echo installed=no; fi
+        if [ -s "$runtime/isolated" ]; then echo "isolated=$(cat "$runtime/isolated")"
+        else echo isolated=no; fi
+        if [ -f "$base/enabled" ]; then echo enabled=yes; else echo enabled=no; fi
+        if alive; then echo running=yes
+        else
+            echo running=no
+            if [ -s "$runtime/log" ]; then busybox tail -c 2048 "$runtime/log"; fi
+        fi ;;
+    server-off|pause|isolate|tick|server-on)
+        [ -f "$base/ready" ] || exit 0
+        lock
+        case "$1" in
+            server-off) busybox rm -f "$base/enabled"; stop; resume; exit 0 ;;
+            pause) stop; resume; exit 0 ;;
+            isolate) isolate all || stop; exit 0 ;;
+        esac
+        select_kit
+        owned "$kit" || { stop; resume; exit 1; }
+        if [ "$1" = server-on ]; then
+            case "$2" in ''|*[!0-9.]*) exit 1;; esac
+            [ -f /run/wifi/managed ] && [ -s /srv/.network/profile ]
+            read -r owner ssid rest </srv/.network/profile
+            printf '%s %s\n' "$2" "$ssid" >"$base/.new"
+            busybox mv "$base/.new" "$base/enabled"
+        fi
+        [ -f "$base/enabled" ] || exit 0
+        read -r head saved <"$base/enabled"
+        read -r owner ssid rest </srv/.network/profile
+        [ "$saved" = "$ssid" ] && [ "$owner" = "$(cat /run/paired-head)" ] || { stop; resume; exit 1; }
+        local_ip=$(busybox ip -4 -o addr show dev wlan0 | busybox awk '{print $4}')
+        [ -n "$local_ip" ] || { isolate all || stop; exit 1; }
+        if alive; then
+            if [ "$(cat "$runtime/address")" = "$local_ip $head" ]; then
+                resume
+                exit 0
+            fi
+            # The manager binds to one IP. Never restart local work just
+            # because DHCP changed. An explicit server-on authorizes rebind.
+            if [ "$1" = tick ]; then isolate server || stop; exit 0; fi
+        fi
+        stop
+        resume
+        printf '%s %s\n' "$local_ip" "$head" >"$runtime/address"
+        busybox setsid /bin/busybox unshare -mpf /bin/server-launch "$kit" wlan0 "$head" \
+            </dev/null >"$runtime/log" 2>&1 &
+        echo "$!" >"$runtime/runner" ;;
+    *) exit 1 ;;
+esac

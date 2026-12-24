@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Shared Linux runtime. Keep the payload explicit to exclude local profiles and builds.
+set -euo pipefail
+checkout=$(cd -- "$(dirname -- "$0")/.." && pwd)
+"$checkout/packaging/check-keyring"
+prefix=${1:?Expected a staging prefix}
+runtime="$prefix/lib/dullahan-head"
+for module in auto_unlock battery demo discovery head_identity installer management \
+    manager_package maintenance recovery wireless ownership parse saved_wifi serial_port server_usb serverctl usb_gate web_trust; do
+  install -Dm644 "$checkout/host/$module.py" "$runtime/host/$module.py"
+done
+for entry in dullahan workload-backup; do
+  install -Dm755 "$checkout/host/$entry" "$runtime/host/$entry"
+done
+install -Dm755 "$checkout/host/console.py" "$runtime/host/console.py"
+install -Dm644 "$checkout/host/Console.qml" "$runtime/host/Console.qml"
+install -d "$runtime/host/ui"
+install -m644 "$checkout"/host/ui/*.qml "$checkout/host/ui/qmldir" "$runtime/host/ui/"
+for entry in access snapshot status; do
+  install -Dm644 "$checkout/ssh/$entry" "$runtime/ssh/$entry"
+done
+install -d "$prefix/bin"
+ln -s ../lib/dullahan-head/host/dullahan "$prefix/bin/dullahan"
+ln -s ../lib/dullahan-head/host/console.py "$prefix/bin/dullahan-console"
+ln -s ../lib/dullahan-head/host/workload-backup "$prefix/bin/dullahan-workload-backup"
+install -Dm644 "$checkout/host/70-dullahan-v07.rules" "$prefix/lib/udev/rules.d/70-dullahan-v07.rules"
+install -d "$runtime/docs/releases"
+install -m644 "$checkout"/docs/releases/*-installer.sha256 "$runtime/docs/releases/"
+install -Dm644 "$checkout/docs/SHA256SUMS" "$runtime/docs/SHA256SUMS"
+install -Dm644 "$checkout/docs/live-partition-table.csv" "$runtime/docs/live-partition-table.csv"
+install -Dm644 "$checkout/LICENSE" "$prefix/share/licenses/dullahan-head/LICENSE"
+touch "$runtime/.packaged"
+
+cp -a "${DULLAHAN_RUNTIME:?Missing private runtime}/python" "$runtime/python"
+sed -i '1c #!/usr/lib/dullahan-head/python/bin/python3.13 -EsB' \
+  "$runtime/host/dullahan" "$runtime/host/console.py" "$runtime/host/workload-backup"
+install -Dm644 "$checkout/packaging/arch/dullahan-head.desktop" \
+  "$prefix/share/applications/dullahan-head.desktop"
+install -d "$prefix/lib/systemd/user"
+sed 's|^ExecStart=%h/\.local/bin/dullahan auto watch$|ExecStart=/usr/bin/dullahan auto watch|' \
+  "$checkout/host/dullahan-auto.service" >"$prefix/lib/systemd/user/dullahan-auto.service"
+chmod 644 "$prefix/lib/systemd/user/dullahan-auto.service"
+grep -Fxq 'ExecStart=/usr/bin/dullahan auto watch' "$prefix/lib/systemd/user/dullahan-auto.service"
+install -Dm644 "$checkout/packaging/arch/80-dullahan-head.preset" \
+  "$prefix/lib/systemd/user-preset/80-dullahan-head.preset"
+install -Dm644 "$checkout/packaging/repositories/release.gpg" "$prefix/share/keyrings/dullahan.gpg"

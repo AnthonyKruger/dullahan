@@ -1,0 +1,7 @@
+Package: dullahan-head
+Pin: origin packages.dullahanlinux.com
+Pin-Priority: 500
+
+Package: *
+Pin: origin packages.dullahanlinux.com
+Pin-Priority: -1

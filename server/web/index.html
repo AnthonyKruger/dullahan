@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#14141e">
+  <title>Dullahan · Server console</title>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/console.css">
+  <script defer src="/console.js"></script>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="brand" viewBox="0 0 36 36"><path d="M18 2 33 8 30 23 18 34 6 23 3 8Z M18 6 21 11 18 24 15 11Z M10 21H26 M18 21V29" stroke="currentColor" stroke-width="2" fill="none"/></symbol>
+  <symbol id="cell" viewBox="0 0 24 24"><path d="M2 6h17v12H2zM22 10v4M6 9v6m4-6v6m4-6v6"/></symbol>
+  <symbol id="plug" viewBox="0 0 24 24"><path d="M8 2v6m8-6v6M4 8h16M6 8v5l4 4h4l4-4V8m-6 9v5"/></symbol>
+</svg>
+<div id="app">
+  <header><div class="bar wrap">
+    <div class="brand"><svg><use href="#brand"/></svg>DULLAHAN</div>
+    <button class="mode" type="button">Light</button>
+  </div></header>
+  <main class="wrap">
+    <div class="heading">
+      <div><div class="eyebrow">DULLAHAN · BODY</div><h1 id="name"></h1></div>
+      <div class="live"><b id="live" role="status">Connecting</b><small id="updated"></small></div>
+    </div>
+    <div id="metadata"></div>
+    <p id="offline" role="alert" hidden>Waiting for a fresh reading from the server…</p>
+    <div id="readings" hidden>
+    <div class="tiles">
+      <article><h2>CPU</h2><strong id="cpu"></strong><canvas id="spark"></canvas></article>
+      <article><h2>Memory</h2><strong id="memory"></strong><small id="ramInfo"></small><progress max="100" aria-label="Memory used" id="ramBar"></progress></article>
+      <article><h2>Storage</h2><strong id="storage"></strong><small id="diskInfo"></small><progress max="100" aria-label="Storage used" id="diskBar"></progress></article>
+      <article><h2>Network</h2><div class="speed"><span>↓</span><strong id="down"></strong></div><div class="speed"><span>↑</span><strong id="up"></strong></div></article>
+    </div>
+    <div class="graphs">
+      <article>
+        <div class="row"><h2>Resource usage</h2><div id="range" role="group" aria-label="Chart time range">
+          <button data-minutes="5" aria-pressed="true">5m</button><button data-minutes="15" aria-pressed="false">15m</button><button data-minutes="30" aria-pressed="false">30m</button>
+        </div></div>
+        <div class="legend"><span>CPU</span><span>Memory</span></div>
+        <div class="plot"><canvas id="usage" aria-label="CPU and memory percentages over time"></canvas></div>
+      </article>
+      <article id="power">
+        <div class="row"><h2>Battery</h2><small id="supply"><svg aria-hidden="true"><use id="supplyIcon"/></svg><span id="source"></span></small></div>
+        <div class="powerValues">
+          <div><strong id="level"></strong><small>Charge</small></div>
+          <div id="powerStatus">
+            <button type="button" id="powerDetails" aria-describedby="powerNote">
+              <strong id="runtime"></strong><small id="powerLabel"></small>
+            </button>
+            <span id="powerNote" role="tooltip" hidden></span>
+          </div>
+          <div><strong id="temperature"></strong><small>Temperature</small></div>
+        </div>
+        <div class="plot"><canvas id="drain" aria-label="Estimated charge over time"></canvas></div>
+      </article>
+    </div>
+    <article id="services">
+      <div class="row"><h2>Services</h2><small id="count"></small></div>
+    </article>
+    </div>
+    <footer><span>Dullahan · Body</span><span>Read-only console</span></footer>
+  </main>
+</div>
+</body></html>

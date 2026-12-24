@@ -1,0 +1,20 @@
+#!/bin/sh
+# Keep the service files private. Copy only a fixed set of non-secret fields.
+set -eu
+umask 077
+while kill -0 "$1" 2>/dev/null; do
+    {
+        busybox head -1 /run/charge.status
+        busybox head -1 /run/gauge.history
+        if [ -r /lib/estimate.awk ]; then
+            read -r up rest </proc/uptime
+            offline=0
+            if [ "$(cat /sys/class/power_supply/usb/online)" = 0 ]; then offline=1; fi
+            busybox awk -v now="${up%.*}" -v offline="$offline" -f /lib/estimate.awk /run/gauge.history
+        fi
+        busybox head -8 /run/hwd.history | busybox grep -E '^(uptime_s=|mtktscpu |mtktsbattery )'
+    } >/run/ssh-state/status.tmp
+    busybox chmod 644 /run/ssh-state/status.tmp
+    busybox mv /run/ssh-state/status.tmp /run/operator-status
+    sleep 5
+done

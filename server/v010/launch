@@ -1,0 +1,47 @@
+#!/bin/sh
+# Run after unlock in a fresh mount and PID namespace. Never mount the host's /dev.
+set -eu
+export PATH=/bin
+umask 022
+root=/run/debian
+state=/srv/.server
+kit=$1
+iface=$2
+head=$3
+[ "$(busybox id -u)" = 0 ]
+[ "$$" = 1 ]
+[ ! -L "$state" ] && [ "$(busybox stat -c %u:%a "$state")" = 0:700 ]
+[ ! -L "$state/root" ] && [ -f "$state/ready" ]
+[ "$(cat "$state/owner")" = "$(cat /run/paired-head)" ]
+mkdir -p "$root"
+mount --bind "$state/root" "$root"
+mount -o remount,bind,exec,nodev,nosuid "$root" "$root"
+for d in dev run proc etc tmp; do [ -d "$root/$d" ] && [ ! -L "$root/$d" ] || exit 1; done
+mount -t proc -o nosuid,nodev,noexec proc "$root/proc"
+mount -t tmpfs -o mode=755,nosuid,size=4m tmpfs "$root/dev"
+busybox mknod -m 666 "$root/dev/null" c 1 3
+busybox mknod -m 666 "$root/dev/zero" c 1 5
+busybox mknod -m 666 "$root/dev/full" c 1 7
+busybox mknod -m 666 "$root/dev/random" c 1 8
+busybox mknod -m 666 "$root/dev/urandom" c 1 9
+busybox mknod -m 666 "$root/dev/tty" c 5 0
+mkdir -p "$root/dev/pts" "$root/dev/shm"
+mount -t devpts -o newinstance,ptmxmode=0666,gid=5,mode=620 devpts "$root/dev/pts"
+busybox ln -s pts/ptmx "$root/dev/ptmx"
+busybox ln -s /proc/self/fd "$root/dev/fd"
+mount -t tmpfs -o mode=1777,nosuid,nodev,size=32m tmpfs "$root/dev/shm"
+mount -t tmpfs -o mode=755,nosuid,nodev,size=32m tmpfs "$root/run"
+mkdir -m 700 "$root/run/dullahan"
+for file in manager head.crt body.crt body.key host head.pub; do
+    busybox cp "$kit/$file" "$root/run/dullahan/"
+done
+busybox chmod 700 "$root/run/dullahan/manager"
+[ "$(busybox awk '{print $2}' "$kit/head.pub")" = "$(cat /run/paired-head)" ]
+[ ! -L "$root/etc/resolv.conf" ]
+busybox cp -L /etc/resolv.conf "$root/etc/resolv.conf"
+busybox chmod 644 "$root/etc/resolv.conf"
+busybox cp "$kit/enter" "$root/run/dullahan/"
+# Drop mount/raw-device/ptrace powers before running the service environment.
+exec busybox chroot "$root" /usr/bin/setpriv --no-new-privs \
+ --bounding-set=-all,+chown,+dac_override,+fowner,+fsetid,+kill,+setuid,+setgid,+net_admin,+net_raw,+net_bind_service,+sys_chroot,+setfcap \
+ /bin/bash /run/dullahan/enter "$iface" "$head"

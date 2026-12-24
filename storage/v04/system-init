@@ -1,0 +1,13 @@
+#!/bin/sh
+export PATH=/bin HOME=/root
+umask 077
+notice() { printf '<6>dullahan: %s\n' "$*" > /dev/kmsg; }
+. /lib/headless-usb.sh
+. /lib/start-hardware
+port=$(acm_port_number /config/usb_gadget/rh3)
+tty_name=ttyGS$port
+while ! create_tty_node "$tty_name" /sys/class/tty /dev; do sleep 1; done
+while :; do
+    getty -L -w -n -l /bin/usb-shell 115200 "$tty_name" vt100
+    sleep 1
+done

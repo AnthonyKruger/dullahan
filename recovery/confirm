@@ -1,0 +1,36 @@
+#!/bin/sh
+# One attempt per boot. Never retry a failed metadata write.
+export PATH=/bin
+umask 077
+[ "$(cat /etc/role)" = recovery ] || exit 1
+ready() {
+    /bin/check >/dev/null || return 1
+    [ "$(cat /sys/block/sdc/sdc3/dev)" = 8:35 ] || return 1
+    [ -z "$(ls /sys/block/sdc/sdc3/holders)" ] || return 1
+    if busybox grep -q ' 8:35 ' /proc/self/mountinfo; then return 1; fi
+    [ -c /dev/ttyGS0 ] && [ -x /bin/usb-shell ] || return 1
+    [ -n "$(cat /config/usb_gadget/rh3/UDC)" ] || return 1
+    busybox pidof getty >/dev/null || [ -e /run/console-open ] || return 1
+    for svc in hwd thermal gauge charge; do busybox pidof "$svc" >/dev/null || return 1; done
+    sample=$(/run/hwd status) || return 1
+    echo "$sample" | busybox grep -q '^sample=recent ' || return 1
+    for zone in mtktscpu mtktsbattery mtktscharger mtktscharger2; do
+        echo "$sample" | busybox grep -Eq "^$zone mC=[0-9]+ mode=enabled" || return 1
+    done
+}
+echo 'pending health checks' >/run/confirmation
+sleep 12
+n=0
+while [ "$n" -lt 25 ]; do
+    if ready; then
+        if /bin/control confirm >/run/confirm.result 2>&1; then
+            busybox mv /run/confirm.result /run/confirmation
+        else
+            echo 'confirmation refused or failed' >/run/confirmation
+        fi
+        exit
+    fi
+    n=$((n+1))
+    sleep 2
+done
+echo 'health checks timed out' >/run/confirmation

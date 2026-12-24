@@ -1,0 +1,27 @@
+#!/bin/sh
+# v0.3 activates the radio on the first explicit scan or connection only.
+set -eu
+export PATH=/bin
+umask 077
+case "${1:-connect}" in
+    list|connect|restore)
+        if [ ! -e /run/wifi/ready ]; then
+            mkdir /run/wifi/startup 2>/dev/null || {
+                echo 'Wi-Fi startup in progress or failed. Inspect /run/wifi/start.log.'
+                exit 1
+            }
+            echo 'Starting RH3 Wi-Fi...'
+            if /run/rh3-start >/run/wifi/start.log 2>&1; then
+                : >/run/wifi/ready
+            else
+                echo 'Wi-Fi initialization failed. Inspect /run/wifi/start.log over USB.'
+                exit 1
+            fi
+        fi;;
+    status|disconnect)
+        if [ ! -f /run/wifi/ready ]; then
+            echo 'Wi-Fi inactive'
+            exit 0
+        fi;;
+esac
+exec /run/wifi/wifi "$@"

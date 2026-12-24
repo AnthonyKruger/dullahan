@@ -1,0 +1,256 @@
+#!/bin/sh
+# Server only. The USB gate serializes requests with the reconnect worker.
+set -efu
+export PATH=/bin LC_ALL=C
+umask 077
+ulimit -c 0
+. /lib/authority
+d=/run/wifi
+dir=/srv/.network
+file=$dir/profile
+ssh=/run/ssh-state
+action=$1
+arg=${2:--}
+
+private_ip() {
+    printf '%s\n' "$1" | busybox awk -F. 'NF!=4 {exit 1}
+        {for(i=1;i<=4;i++) if ($i!~/^(0|[1-9][0-9]?[0-9]?)$/ || $i>255) exit 1}
+        !($1==10 || ($1==192 && $2==168) || ($1==172 && $2>=16 && $2<=31)) {exit 1}
+        END {if (NR!=1) exit 1}'
+}
+valid_ssid() {
+    [ "${#1}" -ge 2 ] && [ "${#1}" -le 64 ] && [ $((${#1}%2)) = 0 ] &&
+        case "$1" in *[!0-9a-f]*) return 1;; esac
+}
+profile() {
+    [ -f "$file" ] && [ ! -L "$file" ] &&
+        [ "$(busybox stat -c %u:%a:%h "$file")" = 0:600:1 ] &&
+        [ "$(busybox wc -l <"$file")" = 1 ] &&
+        read -r owner ssid psk client pin extra <"$file" &&
+        [ -z "$extra" ] && [ "$owner" = "$head" ] &&
+        valid_ssid "$ssid" && valid_secret "$psk" || return 1
+    if [ "$client" = off ]; then [ "$pin" = - ]
+    else private_ip "$client" && valid_public "$pin"
+    fi
+}
+persist_profile() {
+    [ -d "$dir" ] || mkdir -m 700 "$dir"
+    tmp=$dir/.pending
+    busybox rm -f "$tmp"
+    printf '%s %s %s %s %s\n' "$head" "$ssid" "$psk" "$client" "$pin" >"$tmp"
+    busybox sync
+    busybox mv -f "$tmp" "$file"
+    busybox sync
+}
+body_key() {
+    host=/srv/.identity/host
+    [ "$(busybox stat -c %u:%a:%h "$host")" = 0:600:1 ] || return 1
+    lab=/run/ssh-lab
+    body=$("$lab/ld-linux-aarch64.so.1" --library-path "$lab" "$lab/ssh-keygen" -y -P '' -f "$host" </dev/null) || return 1
+    [ "$body" = "$(cat "$host.pub")" ] || return 1
+    set -- $body
+    [ "$1" = ssh-ed25519 ] && valid_public "$2" || return 1
+    body=$2
+}
+address() {
+    [ -f "$d/enabled" ] || return 1
+    state=$(busybox timeout 6 /bin/wifi status 2>/dev/null) || return 1
+    printf '%s\n' "$state" | busybox grep -qx 'wpa_state=COMPLETED' || return 1
+    ip=$(printf '%s\n' "$state" | busybox sed -n 's/^ip_address=\([0-9.]*\)$/\1/p')
+    private_ip "$ip"
+}
+listening() {
+    [ -s "$ssh/addresses" ] && [ -s "$ssh/pid" ] &&
+        read -r bound source <"$ssh/addresses" && read -r pid <"$ssh/pid" &&
+        [ "$bound" = "$ip" ] && [ "$(busybox readlink "/proc/$pid/exe")" = /run/ssh-lab/sshd ]
+}
+serve() {
+    private_ip "$client"
+    [ "$ip" != "$client" ]
+    body_key
+    [ "$pin" = "$body" ]
+    printf 'ssh-ed25519 %s\n' "$head" >"$d/head.pub"
+    /run/ssh-access serve "$ip" "$client" "$d/head.pub"
+    echo "BODY $body"
+    echo "ONLINE $ip"
+}
+stop_ssh() {
+    : >"$d/ssh-paused"
+    /run/ssh-access stop
+}
+pause() {
+    : >"$d/paused"
+    busybox rm -f "$d/managed" "$d/lost"
+    stop_ssh
+    /bin/wifi disconnect || {
+        # An unavailable radio must not prevent verified ownership recovery.
+        [ "$action" = revoke ] || [ "$action" = shutdown ] || exit 1
+    }
+}
+join_saved() {
+    printf '%s %s\n' "$ssid" "$psk" | /bin/wifi restore
+    : >"$d/managed"
+    busybox rm -f "$d/paused" "$d/lost"
+}
+retry() {
+    # Recheck between sleeps so a USB change takes effect immediately.
+    read -r uptime rest </proc/uptime
+    now=${uptime%.*}
+    delay=15
+    if [ -s "$d/retry" ]; then
+        read -r next delay <"$d/retry"
+        [ "$now" -ge "$next" ] || exit 0
+    fi
+    longer=$((delay*2))
+    if [ "$longer" -gt 300 ]; then longer=300; fi
+    printf '%s %s\n' "$((now+delay))" "$longer" >"$d/retry"
+    join_saved
+    busybox rm -f "$d/retry"
+}
+tick() {
+    [ ! -f "$d/paused" ] && profile || exit 0
+    if [ ! -f "$d/managed" ]; then
+        [ ! -e "$d/enabled" ] || exit 0
+        retry
+    fi
+    if ! address; then
+        if [ -f "$ssh/addresses" ]; then /run/ssh-access stop; fi
+        # Give the existing supplicant and DHCP monitor time to recover.
+        read -r uptime rest </proc/uptime
+        now=${uptime%.*}
+        if [ ! -s "$d/lost" ]; then echo "$now" >"$d/lost"; exit 0; fi
+        [ $((now-$(cat "$d/lost"))) -ge 75 ] || exit 0
+        /bin/wifi disconnect
+        busybox rm -f "$d/managed" "$d/lost"
+        retry
+        exit 0
+    fi
+    busybox rm -f "$d/lost"
+    if [ -s "$ssh/addresses" ]; then
+        if listening; then exit 0; fi
+        /run/ssh-access stop
+    fi
+    [ "$client" != off ] && [ ! -f "$d/ssh-paused" ] || exit 0
+    serve
+}
+report() {
+    saved=none
+    policy=off
+    if profile; then
+        saved=saved
+        policy=$client
+    fi
+    mode=idle
+    if [ -f "$d/paused" ]; then mode=paused
+    elif [ -f "$d/managed" ]; then mode=managed
+    elif [ -f "$d/retry" ]; then mode=retrying
+    fi
+    echo "profile=$saved wifi_auto=$mode ssh_auto=$policy"
+    if [ -f "$d/ssh-paused" ]; then echo 'ssh_auto_paused=yes'; fi
+    if address && listening && body_key; then
+        echo "BODY $body"
+        echo "ONLINE $ip"
+        echo "ssh=running head_ipv4=$source"
+    else
+        echo 'ssh=stopped'
+    fi
+    /bin/wifi status
+}
+
+if [ "$action" = watch ]; then
+    while :; do
+        if [ -f "$file" ]; then /bin/network tick || :; fi
+        sleep 10
+    done
+fi
+if [ "$action" = tick ]; then
+    mkdir "$d/policy.lock" 2>/dev/null || exit 0
+else
+    tries=0
+    until mkdir "$d/policy.lock" 2>/dev/null; do
+        tries=$((tries+1))
+        [ "$tries" -lt 55 ] || exit 1
+        sleep 1
+    done
+fi
+tmp=
+cleanup() {
+    if [ -n "$tmp" ]; then busybox rm -f "$tmp"; fi
+    busybox rmdir "$d/policy.lock"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+if [ -e "$dir" ] || [ -L "$dir" ]; then
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(busybox stat -c %u:%a "$dir")" = 0:700 ] || exit 1
+fi
+read -r head </run/paired-head
+valid_public "$head" || exit 1
+case "$action" in
+    tick) tick ;;
+    network) report ;;
+    wifi-list)
+        [ ! -e "$d/enabled" ] || { echo 'Run wifi disconnect first.'; exit 1; }
+        /bin/wifi list ;;
+    wifi)
+        [ ! -f "$d/managed" ] || { echo 'Run wifi disconnect first.'; exit 1; }
+        : >"$d/paused"
+        /bin/wifi ;;
+    remember)
+        [ ! -f "$d/enabled" ] || { echo 'Run wifi disconnect first.'; exit 1; }
+        ssid=$arg
+        valid_ssid "$ssid" || exit 1
+        read -r psk
+        valid_secret "$psk" || exit 1
+        client=off pin=-
+        stop_ssh
+        join_saved
+        persist_profile
+        busybox rm -f "$d/retry" "$d/ssh-paused"
+        echo 'Network saved. Automatic SSH off.' ;;
+    disconnect|shutdown) pause ;;
+    reconnect)
+        profile || exit 1
+        pause
+        busybox rm -f "$d/paused" "$d/ssh-paused" "$d/retry"
+        retry
+        address
+        if [ "$client" != off ]; then serve; fi ;;
+    forget|revoke)
+        pause
+        busybox rm -f "$file" "$dir/.pending" "$d/retry"
+        busybox sync
+        echo 'Network and automatic SSH settings removed.' ;;
+    start)
+        client=$arg
+        private_ip "$client"
+        address
+        [ ! -s "$ssh/addresses" ]
+        body_key
+        pin=$body
+        : >"$d/ssh-paused"
+        serve ;;
+    stop) stop_ssh ;;
+    auto-ssh)
+        profile || exit 1
+        if [ "$arg" = off ]; then
+            client=off pin=-
+            stop_ssh
+            persist_profile
+            echo 'Automatic SSH disabled.'
+        else
+            [ -f "$d/managed" ] && [ ! -f "$d/paused" ] || exit 1
+            client=${arg%%,*}
+            pin=${arg#*,}
+            private_ip "$client"
+            valid_public "$pin" || exit 1
+            address
+            body_key
+            [ "$body" = "$pin" ] && [ "$ip" != "$client" ] || exit 1
+            stop_ssh
+            serve
+            persist_profile
+            busybox rm -f "$d/ssh-paused"
+            echo 'Automatic SSH enabled.'
+        fi ;;
+    *) exit 1 ;;
+esac

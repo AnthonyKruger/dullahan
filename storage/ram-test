@@ -1,0 +1,162 @@
+#!/bin/sh
+set -eu
+export PATH=/bin LD_LIBRARY_PATH=/lib
+/bin/busybox --install -s /bin
+cryptsetup --version
+/bin/mke2fs -V
+umask 077
+guard() {
+    case "$1" in 13|14|15) ;; *) return 1 ;; esac
+    [ "$(cat /sys/block/loop$1/loop/backing_file)" = "/disk$1" ] &&
+    [ "$(cat /sys/block/loop$1/size)" = 262144 ] &&
+    [ "$(stat -c '%t:%T' /dev/loop$1)" = "7:$(printf %x $((8*$1)))" ] &&
+    [ "$(stat -f -c %T /disk$1)" = tmpfs ] || exit 1
+}
+cleanup() {
+    set +e
+    for dir in merged upper data vault; do umount /$dir 2>/dev/null; done
+    for i in 15 14; do
+        if [ -b /dev/mapper/dullram$i ]; then
+            cryptsetup close dullram$i || echo "close failed $i"
+        fi
+    done
+}
+trap cleanup EXIT
+newkey() {
+    dd if=/dev/urandom of="/run/key$1" bs=64 count=1 2>/dev/null
+}
+seal() {
+    guard "$1"
+    [ -z "$(ls /sys/block/loop$1/holders)" ]
+    echo "LUKS2 format RAM loop$1"
+    cryptsetup luksFormat --batch-mode --type luks2 --sector-size 4096 \
+        --pbkdf argon2id --pbkdf-memory 65536 --pbkdf-parallel 2 --pbkdf-force-iterations 4 \
+        --key-file "/run/key$1" "/dev/loop$1"
+}
+mapped() {
+    guard "$1"
+    dm=$(ls "/sys/block/loop$1/holders")
+    case "$dm" in dm-[0-9]) ;; *) exit 1 ;; esac
+    [ "$(cat /sys/block/$dm/dm/name)" = "dullram$1" ]
+    [ "$(ls /sys/block/$dm/slaves)" = "loop$1" ]
+    [ "$(stat -c '%t:%T' /dev/mapper/dullram$1)" = "fd:${dm#dm-}" ]
+}
+open_disk() {
+    guard "$1"
+    cryptsetup open --type luks2 --key-file "/run/key$1" "/dev/loop$1" "dullram$1"
+    mapped "$1"
+}
+make_ext4() {
+    mapped "$1"
+    /bin/mke2fs -q -t ext4 -b 4096 -m 1 -E nodiscard /dev/mapper/dullram$1
+}
+attach() {
+    mapped "$1"
+    mount -t ext4 -o nodev,nosuid,noexec "/dev/mapper/dullram$1" "$2"
+    grep -q " $2 ext4 " /proc/mounts
+}
+for i in 15 14; do
+    newkey "$i"
+    seal "$i"
+    open_disk "$i"
+    make_ext4 "$i"
+    echo "PASS encrypted ext4 $i"
+done
+attach 15 /data
+attach 14 /vault
+mkdir -p /data/system /data/state/cloud /data/state/config
+mkdir /data/system/nested
+echo hidden > /data/system/nested/old
+echo original > /data/system/base
+echo removable > /data/system/obsolete
+echo move > /data/system/source
+echo synthetic > /data/state/config/user
+dd if=/dev/urandom of=/data/state/cloud/sample bs=1M count=4 2>/dev/null
+(cd /data; sha256sum system/base system/obsolete system/source system/nested/old state/cloud/sample state/config/user > /run/files)
+umount /data
+cryptsetup close dullram15
+guard 15
+if cryptsetup open --test-passphrase --tries 1 --key-file /run/key14 /dev/loop15; then exit 1; fi
+[ ! -e /dev/mapper/dullram15 ]
+open_disk 15
+/bin/e2fsck -fn /dev/mapper/dullram15
+attach 15 /data
+mount -o remount,ro /data
+(cd /data; sha256sum -c /run/files >/dev/null)
+echo 'PASS wrong key rejected, reopen, ext4 check and original data'
+overlay_test() {
+    mkdir /upper/files /upper/work || return 1
+    mount -t overlay -o lowerdir=/data/system,upperdir=/upper/files,workdir=/upper/work,nosuid,nodev overlay /merged || return 1
+    [ "$(cat /merged/base)" = original ] &&
+    echo changed > /merged/base &&
+    [ "$(cat /merged/base)" = changed ] &&
+    [ "$(cat /upper/files/base)" = changed ] &&
+    mv /merged/source /merged/destination &&
+    [ "$(cat /merged/destination)" = move ] &&
+    [ ! -e /merged/source ] &&
+    rm /merged/obsolete &&
+    [ ! -e /merged/obsolete ] &&
+    echo new > /merged/new &&
+    [ ! -e /data/system/new ] &&
+    (cd /data; sha256sum -c /run/files >/dev/null) || return 1
+    echo "Checking directory replacement on $1"
+    rm /merged/nested/old && rmdir /merged/nested &&
+    mkdir /merged/nested && echo visible > /merged/nested/new &&
+    [ ! -e /merged/nested/old ] && [ -e /data/system/nested/old ] || return 1
+    umount /merged || return 1
+    mount -t overlay -o lowerdir=/data/system,upperdir=/upper/files,workdir=/upper/work,nosuid,nodev overlay /merged || return 1
+    [ ! -e /merged/nested/old ] && [ "$(cat /merged/nested/new)" = visible ] &&
+    [ ! -e /merged/obsolete ] && [ ! -e /merged/source ] &&
+    [ "$(cat /merged/base)" = changed ] && [ "$(cat /merged/new)" = new ] &&
+    [ "$(cat /merged/destination)" = move ] && umount /merged
+}
+mount -t tmpfs -o size=16m tmpfs /upper
+if overlay_test tmpfs; then
+    echo 'PASS OverlayFS tmpfs upper'
+else
+    echo 'FAIL OverlayFS tmpfs upper'
+    umount /merged 2>/dev/null || :
+fi
+umount /upper
+guard 13
+[ -z "$(ls /sys/block/loop13/holders)" ]
+/bin/mke2fs -q -t ext4 -b 4096 -E nodiscard /dev/loop13
+mount -t ext4 -o nodev,nosuid /dev/loop13 /upper
+overlay_test ext4
+echo 'PASS OverlayFS RAM ext4 upper, copy-up, create, rename, delete, remount, unchanged lower'
+umount /upper
+tar -cf /vault/archive.new -C /data system state
+tar -tf /vault/archive.new >/dev/null
+mv /vault/archive.new /vault/archive
+sha256sum /vault/archive > /run/expected
+umount /vault
+cryptsetup close dullram14
+open_disk 14
+attach 14 /vault
+mount -o remount,ro /vault
+sha256sum -c /run/expected
+echo 'PASS encrypted backup and reopen'
+umount /data
+cryptsetup close dullram15
+# Rebuild the disposable primary with a fresh key.
+mv /run/key15 /run/old
+newkey 15
+seal 15
+if cryptsetup open --test-passphrase --tries 1 --key-file /run/old /dev/loop15; then exit 1; fi
+open_disk 15
+make_ext4 15
+attach 15 /data
+[ ! -e /data/state ]
+tar -xpf /vault/archive -C /data
+umount /data
+cryptsetup close dullram15
+open_disk 15
+/bin/e2fsck -fn /dev/mapper/dullram15
+mount -t ext4 -o ro,noload,nodev,nosuid /dev/mapper/dullram15 /data
+(cd /data; sha256sum -c /run/files)
+[ "$(stat -c %a /data/state/config/user)" = 600 ]
+umount /data
+umount /vault
+cryptsetup close dullram15
+cryptsetup close dullram14
+echo 'PASS primary re-created, old key rejected, restored data, permissions and final reopen'

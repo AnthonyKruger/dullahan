@@ -1,0 +1,42 @@
+#!/bin/sh
+# Read-only storage inventory. Run inside the isolated tmpfs installer.
+set -eu
+export PATH=/bin
+umask 077
+fail() { echo "STOP $*" >&2; exit 1; }
+[ "$(stat -f -c %T /)" = tmpfs ] || fail root
+[ "$(wc -l < /proc/swaps)" -eq 1 ] || fail swap
+[ "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -gt 262144 ] || fail memory
+[ ! -e /sys/block/dm-0 ] || fail device-mapper
+actual=$(/bin/layout)
+[ "$actual" = "$(cat /etc/rh3-layout)" ] || fail geometry
+node() {
+    part=/sys/block/sdc/sdc$1
+    IFS=: read -r major minor < "$part/dev"
+    if [ ! -e /dev/"$2" ]; then mknod -m 400 /dev/"$2" b "$major" "$minor"; fi
+    [ "$(stat -c '%t:%T' /dev/"$2")" = "$(printf '%x:%x' "$major" "$minor")" ] || fail node
+    [ "$(blockdev --getsize64 /dev/"$2")" = "$3" ] || fail capacity
+}
+node 3 rh3-para 524288
+node 29 boot_a 33554432
+node 45 boot_b 33554432
+node 50 userdata 120465620992
+[ -z "$(ls "$part/holders")" ] || fail holder
+[ "$(blockdev --getro /dev/userdata)" = 0 ] || fail read-only
+[ "$(blockdev --getss /dev/userdata)" = 4096 ] || fail sectors
+for tab in /proc/self/mountinfo /proc/1/mountinfo; do
+    [ -r "$tab" ] || fail mounts
+    awk -v id="$major:$minor" '$3==id {found=1} END {exit (NR==0 || found)}' "$tab" || fail mounted
+done
+status=$(/bin/control status)
+echo "$status"
+echo "$status" | grep -qx 'active=b crc=valid' || fail slot
+for slot in A B; do
+    echo "$status" | grep -Eq "^$slot priority=([1-9]|1[0-5]) retries=[0-7] successful=1 verity_error=0$" || fail fallback
+done
+while read -r name count hash; do
+    actual=$(head -c "$count" "/dev/$name" | sha256sum)
+    [ "${actual%% *}" = "$hash" ] || fail "$name digest"
+    echo "Verified $name"
+done < /etc/boots
+echo 'Verified RH3 geometry and idle userdata'

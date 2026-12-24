@@ -1,0 +1,489 @@
+#!/usr/bin/python3
+"""Manage a Dullahan Body over USB or connect over pinned SSH."""
+import argparse
+import base64
+import hashlib
+import ipaddress
+import secrets
+import socket
+import fcntl
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+from serial_port import EXPECTED_USB, configure_port, capture_until
+
+
+def find_phone():
+    ports = []
+    for node in Path("/sys/class/tty").glob("ttyACM*"):
+        for parent in node.resolve().parents:
+            if not (parent / "idVendor").exists():
+                continue
+            try:
+                identity = tuple((parent / key).read_text().strip()
+                                 for key in ("idVendor", "idProduct", "product"))
+                if identity == EXPECTED_USB:
+                    ports.append(Path("/dev") / node.name)
+            except FileNotFoundError:
+                pass
+            break
+    if not ports:
+        sys.exit("No Dullahan USB shell found. Connect the phone with a data cable.")
+    if len(ports) > 1:
+        sys.exit("Multiple Dullahan consoles found. Connect one phone at a time.")
+    return ports[0]
+
+
+def connect(port, interactive=True):
+    flags = os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK | os.O_NOFOLLOW
+    try:
+        fd = os.open(port, flags)
+    except PermissionError:
+        if not interactive:
+            raise
+        print(f"Requesting temporary serial access to {port} until unplugged.")
+        subprocess.run(["/usr/bin/sudo", "/usr/bin/setfacl", "-m",
+                        f"u:{os.getuid()}:rw", str(port)], check=True)
+        if find_phone() != port:
+            sys.exit("USB port changed. Run dullahan again.")
+        fd = os.open(port, flags)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("Dullahan console already open in another terminal.")
+    configure_port(fd)
+    os.set_blocking(fd, True)
+    return fd
+
+
+def send(fd, block):
+    while block:
+        block = block[os.write(fd, block):]
+
+
+def relay(fd, enrollment=False):
+    if enrollment:
+        print("Enrollment console  |  Ctrl+] cancels the local connection", flush=True)
+    else:
+        print("Dullahan USB shell  |  Type exit or press Ctrl+] to return to your PC", flush=True)
+    saved = termios.tcgetattr(0)
+    try:
+        tty.setraw(0)
+        send(fd, b"\r")
+        line = bytearray()
+        recent = b""
+        while True:
+            ready, _, _ = select.select([0, fd], [], [])
+            if fd in ready:
+                output = os.read(fd, 4096)
+                if not output:
+                    sys.exit("Phone disconnected.")
+                send(1, output)
+                if enrollment:
+                    recent = (recent + output)[-64:]
+                    if recent.endswith(b"heads> "):
+                        return True
+            if 0 in ready:
+                keys = os.read(0, 4096)
+                if not keys or b"\x1d" in keys:
+                    return
+                if enrollment:
+                    send(fd, keys)
+                    continue
+                for index, key in enumerate(keys):
+                    if key in (10, 13):
+                        # BusyBox ash asks the terminal for its cursor position.
+                        command = re.sub(rb"\x1b\[\d+;\d+R", b"", line)
+                        if command.strip() == b"exit":
+                            send(fd, keys[:index + 1])
+                            deadline = time.monotonic() + 0.25
+                            while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                                echo = os.read(fd, 4096)
+                                send(1, echo)
+                                if not echo or b"\n" in echo:
+                                    break
+                            return
+                        line.clear()
+                    elif key in (3, 21):
+                        line.clear()
+                    elif key in (8, 127):
+                        del line[-1:]
+                    elif len(line) < 4096:
+                        line.append(key)
+                send(fd, keys)
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, saved)
+        print(flush=True)
+
+
+def terminate(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+STATE = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "dullahan"
+BUNDLE = Path.home() / ".local/share/dullahan/ssh.tgz"
+DIGEST = "fd1d16d386c3f10361b80150144e4e1de48f75d96d91c2540b43e327fbd6cfed"
+
+
+def wait(fd, marker, timeout=8):
+    data = bytearray()
+    if not capture_until(fd, data, marker, timeout):
+        sys.exit("USB operation timed out. Check the phone with dullahan usb.")
+    return bytes(data).replace(b"\r", b"")
+
+
+def command(fd, script):
+    token = secrets.token_hex(8)
+    send(fd, f'printf "START_%s\\n" {token}; ( {script} ); printf "END_%s %s\\n" {token} "$?"\r'.encode())
+    reply = wait(fd, f"END_{token} [0-9]+\\r?\\n".encode(), 15)
+    if f"END_{token} 0\n".encode() not in reply:
+        sys.exit("Phone command failed. Check Wi-Fi and the SSH lab setup over USB.")
+    return reply.split(f"START_{token}\n".encode())[-1].split(f"END_{token} ".encode())[0].strip()
+
+
+def upload(fd, name, data):
+    token = secrets.token_hex(8)
+    send(fd, (f'stty -echo && (printf "RX_%s\\n" {token}; while read -r x; do '
+              f'[ "$x" = END ] && break; echo "$x"; done | busybox base64 -d >{name}); '
+              f'stty echo; busybox sha256sum {name}\r').encode())
+    wait(fd, f"RX_{token}".encode())
+    try:
+        encoded = base64.b64encode(data)
+        for i in range(0, len(encoded), 768):
+            send(fd, encoded[i:i+768] + b"\n")
+            time.sleep(.001)
+    finally:
+        send(fd, b"END\n")
+    wait(fd, hashlib.sha256(data).hexdigest().encode(), 15)
+
+
+def show_identity():
+    """Report cached public records only. Never initiate a connection."""
+    print("Local records only. Body connection unchecked. Boot integrity unknown.")
+    if not (STATE / "address").exists():
+        print("No local pairing recorded.")
+        return
+    if STATE.is_symlink() or STATE.stat().st_uid != os.getuid() or STATE.stat().st_mode & 0o077:
+        sys.exit("Unsafe local pairing directory.")
+
+    def fingerprint(filename, prefix):
+        path = STATE / filename
+        if path.is_symlink() or not path.is_file():
+            sys.exit("Missing or unsafe public pairing record.")
+        with path.open("rb") as record:
+            data = record.read(4097)
+        match = re.fullmatch(prefix + rb"(ssh-ed25519 [A-Za-z0-9+/=]+)(?: [^\r\n]*)?\n?", data)
+        if len(data) > 4096 or not match:
+            sys.exit("Invalid public pairing record.")
+        result = subprocess.run(["ssh-keygen", "-l", "-E", "sha256", "-f", "-"],
+                                input=match[1] + b"\n", capture_output=True)
+        if result.returncode:
+            sys.exit("Invalid SSH public key.")
+        return result.stdout.split()[1].decode("ascii")
+
+    head = fingerprint("client.pub", b"")
+    body = fingerprint("known_hosts", b"rh3 ")
+    print(f"Head client key   {head}")
+    print(f"Body pinned key   {body}")
+    print("Temporary SSH pairing. Storage unlock is separate.")
+
+
+def pair(fd, remove=False):
+    if not remove:
+        print("Pair only with a trusted Body. USB pairing cannot verify the running OS.", flush=True)
+        if (STATE / "known_hosts").exists():
+            print("Successful pairing will replace the saved Body key.", flush=True)
+    send(fd, b"\r")
+    wait(fd, b"rh3# ")
+    if remove:
+        command(fd, "sh /run/ssh-access stop")
+        if STATE.exists():
+            for filename in ("address", "known_hosts", "client", "client.pub"):
+                (STATE / filename).unlink(missing_ok=True)
+        print("SSH disabled. Local pairing removed.")
+        return
+    address = command(fd, "busybox ip -4 -o addr show dev wlan0 | busybox awk '{split($4,a,\"/\");print a[1]}'").decode()
+    if not address:
+        sys.exit("Connect the phone to Wi-Fi via dullahan usb first.")
+    ip = ipaddress.IPv4Address(address)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        route.connect((str(ip), 2222))
+        client = ipaddress.IPv4Address(route.getsockname()[0])
+    if not ip.is_private or ip.is_loopback or not client.is_private or ip == client:
+        sys.exit("Pairing requires a private LAN.")
+    if command(fd, "if [ -e /run/ssh-state/addresses ]; then echo paired; fi"):
+        sys.exit("Phone already paired. Run dullahan unpair before replacing it.")
+    embedded = command(fd, "if [ -r /etc/dullahan-version ]; then cat /etc/dullahan-version; fi")
+    if embedded and embedded not in (b"v0.3", b"v0.4"):
+        sys.exit("Unsupported Dullahan image version.")
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    if STATE.is_symlink() or STATE.stat().st_uid != os.getuid() or STATE.stat().st_mode & 0o077:
+        sys.exit("Unsafe local pairing directory.")
+    key = STATE / "client"
+    if not key.exists():
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "dullahan",
+                        "-f", key], check=True)
+    public = subprocess.check_output(["ssh-keygen", "-y", "-f", key], stdin=subprocess.DEVNULL)
+    if not public.startswith(b"ssh-ed25519 "):
+        sys.exit("Unexpected key type.")
+    if not embedded:
+        archive = BUNDLE.read_bytes()
+        if hashlib.sha256(archive).hexdigest() != DIGEST:
+            sys.exit("Wrong SSH bundle checksum.")
+        if not command(fd, f"if busybox sha256sum /run/ssh.tgz 2>/dev/null | busybox grep -q ^{DIGEST}; then echo cached; fi"):
+            print("Sending SSH components over USB...", flush=True)
+            upload(fd, "/run/ssh.tgz", archive)
+        command(fd, "busybox tar xzf /run/ssh.tgz -C /run")
+        for name in ("access", "status", "snapshot"):
+            upload(fd, "/run/ssh-" + name, (PROJECT / "ssh" / name).read_bytes())
+    command(fd, "busybox mkdir -p -m 700 /run/ssh-state")
+    upload(fd, "/run/ssh-state/public", public)
+    result = command(fd, f"sh /run/ssh-access pair {ip} {client}")
+    host = re.findall(rb"^HOST (AAAA[A-Za-z0-9+/=]+)$", result, re.M)
+    if len(host) != 1 or not result.endswith(b"READY"):
+        command(fd, "sh /run/ssh-access stop")
+        sys.exit("Host identity not received over USB. Pairing cancelled.")
+    (STATE / "known_hosts").write_bytes(b"rh3 ssh-ed25519 " + host[0] + b"\n")
+    (STATE / "address").write_text(str(ip))
+    print("Paired over USB. Run dullahan for Wi-Fi or dullahan usb for recovery.")
+
+
+def reconnect(fd):
+    """Request a fresh association using only the running supplicant's state."""
+    send(fd, b"\r")
+    wait(fd, b"rh3# ")
+    ip = ipaddress.IPv4Address((STATE / "address").read_text())
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        route.connect((str(ip), 2222))
+        client = ipaddress.IPv4Address(route.getsockname()[0])
+    if command(fd, "cat /run/ssh-state/addresses 2>/dev/null || :") != f"{ip} {client}".encode():
+        sys.exit("Pairing or addresses changed. Check Wi-Fi and pairing with dullahan usb.")
+    if command(fd, "if [ -S /run/wifi/ctrl/wlan0 ]; then echo active; fi") != b"active":
+        sys.exit("No active Wi-Fi session. Use dullahan usb and run wifi first.")
+    reply = command(fd, "/run/net/ld-linux-aarch64.so.1 --library-path /run/net "
+                    "/run/net/wpa_cli -p /run/wifi/ctrl -i wlan0 reassociate")
+    if reply != b"OK":
+        sys.exit("Wi-Fi rejoin request failed. Check wifi status in dullahan usb.")
+    print("Rejoining the current Wi-Fi network...", flush=True)
+    for _ in range(20):
+        time.sleep(2)
+        if command(fd, "wifi status | busybox grep -x wpa_state=COMPLETED || :"):
+            time.sleep(1)
+            return wireless(status=True)
+    sys.exit("No Wi-Fi association after 40 seconds. Check signal and network availability.")
+
+
+def wireless(status=False):
+    ip = ipaddress.IPv4Address((STATE / "address").read_text())
+    args = ["ssh", "-F", "/dev/null", "-p", "2222", "-i", str(STATE / "client")]
+    for option in ("HostKeyAlias=rh3", "StrictHostKeyChecking=yes", "CheckHostIP=no",
+                   "UpdateHostKeys=no", "GlobalKnownHostsFile=/dev/null",
+                   f"UserKnownHostsFile={STATE / 'known_hosts'}", "IdentitiesOnly=yes",
+                   "IdentityAgent=none", "BatchMode=yes", "PreferredAuthentications=publickey",
+                   "ClearAllForwardings=yes", "ForwardAgent=no", "ForwardX11=no",
+                   "KexAlgorithms=sntrup761x25519-sha512@openssh.com", "ConnectTimeout=5", "ServerAliveInterval=15", "ServerAliveCountMax=2"):
+        args += ["-o", option]
+    if not status:
+        print("DULLΛHΛN  |  Wi-Fi · operator  |  exit to disconnect", flush=True)
+    code = subprocess.call([*args, f"operator@{ip}"] + (["/bin/status"] if status else []))
+    if code == 255:
+        print("SSH failed. For a timeout, retry in a minute while Wi-Fi recovers. USB fallback: dullahan reconnect. Investigate host key warnings separately.", file=sys.stderr)
+    return code
+
+
+def enroll(head, label, create):
+    if not re.fullmatch("[a-z0-9_-]{1,32}", label):
+        sys.exit("Use 1 to 32 lowercase letters, digits, underscores or hyphens.")
+    if not os.isatty(0) or not os.isatty(1):
+        sys.exit("Enrollment requires an interactive terminal.")
+    key = head.prepare()
+    print("Use a trusted USB Body. Boot integrity is unknown.")
+    print("Unlock locally if needed, log in as admin and type heads at admin>.")
+    fd = connect(find_phone())
+    try:
+        if not relay(fd, enrollment=True):
+            return 1
+        def request(line):
+            send(fd, line.encode() + b"\r")
+            return wait(fd, rb"heads> ", 30)
+        try:
+            return 0 if head.exchange(label, key, request, create) else 1
+        finally:
+            send(fd, b"exit\r")
+    finally:
+        os.close(fd)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Use server update --release-tag TAG for signed Wi-Fi updates and server update-status to check the running manager. Use server ip for the Body LAN address. Use server web-enable, web-status, web-open or web-disable for the read-only LAN dashboard. Use server web-untrust to remove legacy dashboard trust. Use server terminal for Debian administration. v0.19 supports server install, update, rollback, adopt, on, off and status over trusted USB. "
+        "v0.9 adds discover and automatic LAN rediscovery for ssh and status. "
+        "Use usb wifi save (2.4 GHz), save5 or undo (v0.13), usb reconnect, usb forget and usb auto-ssh on|off|HEAD_IPV4. "
+        "Use usb network to check the listener. Use auto pair, boot, status, watch or one-time rollback. "
+        "v0.6 uses usb status, boot, inspect, identity, health, layout, mounts, check, "
+        "slot, confirm, reboot, fastboot, wifi, network, disconnect, start HEAD_IPV4, "
+        "stop or run 'COMMAND'. Use recover to replace a Head or resume after interruption."))
+    parser.add_argument("mode", nargs="?", choices=("server", "discover", "auto", "recover", "resume", "enroll", "connect", "setup", "setup-check", "identity", "pair", "unpair", "reconnect", "usb", "ssh", "status"))
+    parser.add_argument("target", nargs="?", help="Head name for enroll, Body IPv4 for connect")
+    parser.add_argument("value", nargs="?", help="Head IPv4 for usb start, quoted command for usb run")
+    parser.add_argument("--profile", help="Check a specific paired Body with server update-status. See server profiles.")
+    parser.add_argument("--artifact-root", type=Path, help="Checkout containing Body setup or server build artifacts")
+    parser.add_argument("--release-tag", help="Download a signed HTTPS Body release and update over Wi-Fi")
+    parser.add_argument("--wireless", action="store_true", help="Apply a signed local Body package over paired SSH")
+    parser.add_argument("--manager-package", type=Path, help="Manager package for server install, update or adopt")
+    parser.add_argument("--release-keyring", type=Path, help="Trusted OpenPGP keyring for a signed Body release")
+    parser.add_argument("--release-fingerprint", help="Full primary fingerprint of the trusted release key")
+    parser.add_argument("--allow-unsigned-manager", action="store_true",
+                        help="Use an explicitly selected unsigned local manager build")
+    parser.add_argument("--create", action="store_true", help="Create the first Body key during enrollment")
+    parser.add_argument("--image", choices=("v0.4.2", "v0.5", "v0.6"), help="Fresh installer version for setup or setup-check")
+    args = parser.parse_args()
+    mode = args.mode
+    if args.profile is not None and (mode != "server" or args.target != "update-status"):
+        parser.error("--profile is restricted to server update-status")
+    if mode == "server" and args.target == "profiles":
+        if any(value is not None and value is not False for key, value in vars(args).items()
+               if key not in {"mode", "target"}):
+            parser.error("Use server profiles without additional options")
+        import wireless
+        return wireless.show_profiles()
+    if (args.release_tag and (PROJECT / ".packaged").is_file()
+            and not args.release_keyring and not args.release_fingerprint):
+        args.release_keyring = Path("/usr/share/keyrings/dullahan.gpg")
+        args.release_fingerprint = "FFE05A0A11D5962840FA7C28E921B307060917E0"
+    if args.release_tag is not None or args.wireless or (mode == "server" and args.target == "update-status"):
+        if (mode != "server" or args.target not in ("update", "update-status") or args.value
+                or args.create or args.artifact_root or args.image or args.allow_unsigned_manager):
+            parser.error("Wireless Body updates require server update and signed release options")
+        if args.target == "update-status":
+            if args.release_tag is not None or args.wireless or args.manager_package or args.release_keyring or args.release_fingerprint:
+                parser.error("Use server update-status without update options")
+        elif not (args.release_keyring and args.release_fingerprint and
+                  (bool(args.release_tag) != bool(args.manager_package))):
+            parser.error("Select --release-tag or --wireless --manager-package with --release-keyring and --release-fingerprint")
+        import wireless
+        return wireless.command(args)
+    if args.artifact_root is not None and not (
+        mode in ("setup", "setup-check")
+        or mode == "server" and args.target in ("install", "update", "adopt")
+    ):
+        parser.error("--artifact-root requires setup, setup-check, or server install, update or adopt")
+    artifacts = args.artifact_root or PROJECT
+    if args.manager_package is not None and (
+        mode != "server" or args.target not in ("install", "update", "adopt")
+    ):
+        parser.error("--manager-package requires server install, update or adopt")
+    if bool(args.release_keyring) != bool(args.release_fingerprint):
+        parser.error("--release-keyring and --release-fingerprint must be used together")
+    if args.manager_package is None and (args.release_keyring or args.allow_unsigned_manager):
+        parser.error("Release verification and unsigned opt-in require --manager-package")
+    if args.manager_package is not None and (bool(args.release_keyring) == args.allow_unsigned_manager):
+        parser.error("Select a trusted release keyring and fingerprint, or use --allow-unsigned-manager for a local build")
+    packaged = (PROJECT / ".packaged").is_file()
+    if packaged and args.artifact_root is None:
+        if mode in ("setup", "setup-check") or mode == "server" and args.target == "install":
+            parser.error("Use --artifact-root with the checkout containing the Body installation artifacts")
+        if mode == "server" and args.target in ("update", "adopt") and args.manager_package is None:
+            parser.error("Use --manager-package to select the Body package, or --artifact-root to use a checkout build")
+    if packaged and mode == "server" and args.target in ("install", "update", "adopt"):
+        if args.allow_unsigned_manager or args.manager_package is None:
+            parser.error("Packaged Heads require a signed manager package for USB changes")
+    if args.image and mode not in ("setup", "setup-check"):
+        parser.error("--image is for setup and setup-check only")
+    sys.path.insert(0, str(PROJECT / "host"))
+    import head_identity as head
+    import ownership
+    if args.value is not None and mode != "usb":
+        parser.error("Only usb accepts a third argument")
+    from usb_gate import Gate
+    gate_wait = Gate(STATE.parent)
+    if mode == "server" and not args.create:
+        import server_usb
+        return server_usb.command(artifacts, args.target, lambda: connect(find_phone()), send, gate_wait,
+                                  package=args.manager_package, release_keyring=args.release_keyring,
+                                  release_fingerprint=args.release_fingerprint)
+    if mode == "auto" and not args.create:
+        import auto_unlock
+        return auto_unlock.command(args.target, find_phone, connect, send, gate_wait)
+    if mode in ("recover", "resume") or (mode == "usb" and (args.target or os.path.lexists(ownership.ROOT))):
+        if args.create or (mode != "usb" and args.target):
+            parser.error("Use recover or resume without arguments")
+        return ownership.usb(mode, args.target, args.value, lambda: connect(find_phone()), send, gate_wait)
+    if (args.target is not None) != (mode in ("enroll", "connect")) or (args.create and mode != "enroll"):
+        parser.error("Use enroll NAME [--create] or connect BODY_IP. Other modes take no arguments.")
+    if os.path.lexists(ownership.ROOT) and mode not in ("setup", "setup-check"):
+        if mode not in (None, "ssh", "status", "identity", "connect", "discover"):
+            parser.error("Use signed v0.6 USB commands or recover")
+        public = ownership.select()
+        if mode == "identity":
+            print("Head", head.fingerprint(public))
+            print("Body", head.fingerprint(head.pin()))
+            return 0
+        import discovery
+        if mode == "discover":
+            if not discovery.enabled():
+                parser.error("Enable discovery on the saved network with dullahan usb auto-ssh on")
+            print("Authenticated Body", discovery.resolve(broadcast=True))
+            return 0
+        if mode in (None, "ssh", "status") and discovery.enabled():
+            body, local = discovery.locate()
+            return head.connect(body, status=(mode == "status"), source=local)
+        return head.connect(args.target, status=(mode == "status"))
+    if mode == "discover":
+        parser.error("Pair a Head before using discovery")
+    if mode == "enroll":
+        return enroll(head, args.target, args.create)
+    if mode == "connect":
+        return head.connect(args.target)
+    if os.path.lexists(head.PROFILE) and mode in (None, "ssh", "status", "identity"):
+        if not os.path.lexists(head.PROFILE / "known_hosts"):
+            sys.exit("Incomplete v0.5 profile. Check enrollment over trusted USB. No fallback.")
+        if mode == "identity":
+            return head.display()
+        return head.connect(status=(mode == "status"))
+    if mode == "identity":
+        return show_identity()
+    paired = (STATE / "address").exists()
+    if mode in ("ssh", "status") or not mode:
+        if not paired:
+            sys.exit("Pair with dullahan pair over trusted USB first. Use dullahan usb for the root console.")
+        return wireless(mode == "status")
+    if mode == "reconnect" and not paired:
+        sys.exit("No local pairing. Check the phone with dullahan usb.")
+    if mode == "usb" and not (os.isatty(0) and os.isatty(1)):
+        sys.exit("Run dullahan in an interactive terminal.")
+    fd = connect(find_phone())
+    try:
+        if mode in ("setup", "setup-check"):
+            sys.path.insert(0, str(PROJECT / "host"))
+            from installer import install
+            return install(fd, artifacts, command, upload, send, wait, mode == "setup-check", args.image or "v0.4.2")
+        if mode == "reconnect":
+            return reconnect(fd)
+        if mode in ("pair", "unpair"):
+            pair(fd, mode == "unpair")
+        else:
+            relay(fd)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, termios.error, subprocess.SubprocessError) as error:
+        sys.exit(f"Dullahan: {error}")
+    except KeyboardInterrupt:
+        sys.exit(130)

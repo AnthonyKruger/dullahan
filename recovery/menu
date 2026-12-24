@@ -1,0 +1,43 @@
+#!/bin/sh
+export PATH=/bin
+role=$(cat /etc/role)
+if [ "$role" = recovery ] && [ -x /bin/control ]; then
+    echo 'DULLAHAN v0.4.1 recovery | locked'
+    echo 'Recovery: status, reboot, fastboot'
+    echo yes > /run/console-open
+else
+    echo "DULLAHAN v0.4 $role | locked"
+fi
+echo 'Commands: check, layout, health, mounts, inspect, exit'
+[ "$role" != boot ] || echo 'Type boot to unlock a provisioned v0.4 system.'
+while printf 'recovery> ' && IFS= read -r request; do
+    case "$request" in
+        status)
+            if [ "$role" = recovery ] && [ -x /bin/control ]; then
+                /bin/control status || echo 'Slot status unavailable'
+                cat /run/confirmation
+            else
+                echo 'Unknown command'
+            fi ;;
+        fastboot|reboot)
+            if [ "$role" = recovery ] && [ -x /bin/control ]; then
+                echo "Restarting: $request"
+                /bin/control "$request"
+            else
+                echo 'Unknown command'
+            fi ;;
+        check) /bin/check ;;
+        layout) /bin/layout ;;
+        health) /run/hwd status ;;
+        mounts) cat /proc/mounts ;;
+        inspect) /bin/volume inspect || echo 'Inspection refused or failed.' ;;
+        boot)
+            if [ "$role" = boot ] && /bin/volume boot; then
+                echo ready > /run/handoff
+                exit 0
+            fi
+            echo 'Boot refused or failed.' ;;
+        exit) exit 0 ;;
+        *) echo 'Unknown command' ;;
+    esac
+done

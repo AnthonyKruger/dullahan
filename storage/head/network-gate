@@ -1,0 +1,24 @@
+# Only sourced after the v0.6 gate has verified this request's Head signature.
+case "$action" in
+    wifi|wifi-list|remember|network|disconnect|forget|reconnect|start|stop|auto-ssh)
+        [ "$role" = server ]
+        [ "$public" = "$(cat /run/paired-head)" ]
+        if [ "$action" = remember ]; then
+            valid_secret "$digest" || exit 1
+            echo KEY
+            IFS= read -r -t 60 payload
+            valid_secret "$payload" || exit 1
+            actual=$(printf '%s' "$payload" | busybox sha256sum)
+            [ "${actual%% *}" = "$digest" ]
+        else
+            [ "$digest" = - ]
+        fi
+        auth='0 0 -'
+        save
+        if [ "$action" = remember ]; then
+            printf '%s\n' "$payload" | /bin/network remember "$arg"
+        else
+            /bin/network "$action" "$arg"
+        fi
+        exit 0 ;;
+esac

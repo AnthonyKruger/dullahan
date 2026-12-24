@@ -1,0 +1,104 @@
+#!/bin/sh
+# Root-only RH3 monitor. The Wi-Fi control socket holds the existing session.
+set -uf
+d=/run/wifi
+out=/run/wifi-watch.status
+
+cli() {
+    busybox timeout 4 /run/net/ld-linux-aarch64.so.1 --library-path /run/net \
+        /run/net/wpa_cli -p "$d/ctrl" -i wlan0 "$@"
+}
+
+probe() {
+    busybox arping -q -f -c 1 -w 2 -I wlan0 "$1" >/dev/null 2>&1 ||
+        busybox ping -I wlan0 -c 1 -W 2 "$1" >/dev/null 2>&1
+}
+
+observe() {
+    if [ ! -f "$d/enabled" ]; then echo idle; return; fi
+    if [ ! -S "$d/ctrl/wlan0" ]; then echo no-control; return; fi
+    state=$(cli status 2>/dev/null | busybox awk -F= '$1=="wpa_state"{print $2}')
+    case "$state" in
+        COMPLETED) ;;
+        '') echo no-control; return;;
+        ASSOCIATING|ASSOCIATED|4WAY_HANDSHAKE|GROUP_HANDSHAKE|AUTHENTICATING)
+            echo joining; return;;
+        *) echo disconnected; return;;
+    esac
+    gw=$(busybox ip -4 route show default dev wlan0 |
+        busybox awk '$1=="default" && $2=="via" && $3~/^[0-9.]+$/ {print $3;exit}')
+    if [ -z "$gw" ]; then echo no-route
+    elif probe "$gw"; then echo online
+    else echo gateway-lost
+    fi
+}
+
+renew() {
+    read -r pid <"$d/dhcp.pid" || return 1
+    case "$pid" in ''|*[!0-9]*|0|1) return 1;; esac
+    busybox grep -q /run/wifi/lease "/proc/$pid/cmdline" &&
+        kill -USR1 "$pid"
+}
+
+reset() {
+    misses=0 next=0 delay=45 failure=none stable=0
+}
+
+tick() {
+    now=$1
+    link=$2
+    action=none
+    case "$link" in
+        idle) reset; return;;
+        online)
+            misses=0 failure=none
+            stable=$((stable+1))
+            if [ "$stable" -ge 3 ]; then reset; fi
+            return;;
+        no-control) misses=0 stable=0; return;;
+        joining) limit=6;;
+        no-route|gateway-lost|disconnected) limit=3;;
+        *) return;;
+    esac
+    stable=0
+    if [ "$failure" != "$link" ]; then misses=0; failure=$link; fi
+    misses=$((misses+1))
+    [ "$misses" -ge "$limit" ] && [ "$now" -ge "$next" ] || return 0
+    # The user may have disconnected during a probe.
+    [ -f "$d/enabled" ] || return 0
+    if [ "$link" = no-route ]; then
+        if renew; then action=renew; else action=dhcp-unavailable; fi
+    elif [ "$(cli reassociate 2>/dev/null)" = OK ]; then
+        action=rejoin
+        rejoins=$((rejoins+1))
+    else
+        action=control-error
+    fi
+    last="$action"
+    last_s=$now
+    next=$((now+delay))
+    delay=$((delay*2))
+    if [ "$delay" -gt 300 ]; then delay=300; fi
+    misses=0
+}
+
+monitor() {
+    export PATH=/bin
+    umask 077
+    mkdir "$d/watch.lock" 2>/dev/null || exit 1
+    trap 'busybox rmdir "$d/watch.lock"' EXIT
+    trap 'exit 0' INT TERM HUP
+    reset
+    rejoins=0 last=none last_s=0
+    while :; do
+        sample=$(observe)
+        read -r uptime rest </proc/uptime
+        tick "${uptime%.*}" "$sample"
+        printf 'wifi=%s checked_s=%s misses=%s rejoins=%s last=%s last_s=%s\n' \
+            "$link" "$now" "$misses" "$rejoins" "$last" "$last_s" >"$d/watch.tmp" &&
+            busybox chmod 644 "$d/watch.tmp" && busybox mv "$d/watch.tmp" "$out"
+        sleep 10
+    done
+}
+
+if [ "${1:-}" = run ]; then monitor; fi

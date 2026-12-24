@@ -1,0 +1,28 @@
+{
+  "target": "Ulefone Armor 8 Pro, Gotron-GQ3090RH3, MT6771",
+  "source_build": "X70HEWS86C.GQU.Ulefone.HB.FHJ.TEVMVNYHY3.20241031.V3.05",
+  "stock_inputs_sha256": {
+    "boot_a.img": "d43df845e65b680f7bceaa677b66f4c7e5c39d3dd90099c2a9016b20081a4623",
+    "dtbo_a.img": "0612f0b6e635f4715fda1b1a26435ad2275ef54b68fa15e4280654d1b893142a"
+  },
+  "stock_unsigned_prefix_round_trip_bytes": 19048448,
+  "stock_kernel_sha256": "7e38f76475118401d99919b09791fa13889957fc7a02fe997ee2735e7dbcf43e",
+  "stock_dtb_table_sha256": "62161996b779986732b8c4764931682e03aef3a7fe17fbf1e469740feaa2d767",
+  "busybox_arm64_sha256": "61781806ad3650b0b9d2b3fc6971e2bffdca967af1a95375abd0578bafff14fb",
+  "partition_capacity_bytes": 33554432,
+  "artifacts": {
+    "dullahan-v0.3-rh3-boot.img": {
+      "bytes": 27869184,
+      "sha256": "6e3aecba69b2cfdac0d3df2eeaaa670098ef3e0e2e7e526add70b004a999c853"
+    },
+    "headless-initramfs.cpio.gz": {
+      "bytes": 17617396,
+      "sha256": "ca04a734199f6be8de50f42273b39e6a454d936d130a2e30379fced0e5794dae"
+    }
+  },
+  "network_inputs_sha256": {
+    "wifi": "7d37ef5dee3b608759ffbc00ec00f247ed90bd3fad2476687e7159a87fd11710",
+    "ssh": "fd1d16d386c3f10361b80150144e4e1de48f75d96d91c2540b43e327fbd6cfed"
+  },
+  "storage": "RAM only"
+}

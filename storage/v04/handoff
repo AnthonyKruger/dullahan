@@ -1,0 +1,10 @@
+# Sourced only by the early PID 1 after the verified volume is ready.
+for dir in proc sys config; do
+    mount --move "/$dir" "/newroot/$dir" || remain_alive "Cannot move $dir"
+done
+# The overlay, loop devices and state bind keep their backing mounts alive.
+for dir in lower overlay scratch data; do
+    busybox umount -l "/$dir" || remain_alive "Cannot detach $dir"
+done
+busybox kill -TERM "-$watchers" 2>/dev/null || :
+exec /bin/busybox switch_root /newroot /init

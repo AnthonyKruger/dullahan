@@ -1,0 +1,23 @@
+pkgname=dullahan-head
+pkgver=0.28
+pkgrel=1
+pkgdesc='Dullahan desktop console and paired Body management tools with signed pacman updates (system-wide trust)'
+arch=('x86_64')
+url='https://dullahanlinux.com'
+license=('GPL-3.0-only')
+depends=('gnupg' 'ca-certificates' 'glib2' 'fontconfig' 'freetype2' 'libglvnd' 'libxkbcommon-x11' 'xcb-util-cursor' 'xcb-util-wm' 'xcb-util-keysyms'
+         'wayland' 'krb5' 'dbus' 'gcc-libs' 'openssh' 'openssl' 'iproute2' 'xdg-utils' 'systemd>=256')
+optdepends=(
+  'konsole: open the admin terminal and SFTP from the desktop'
+  'sudo: request serial access when the login session has no USB ACL'
+  'acl: temporary USB access when the login session has no USB ACL'
+  'nss: remove certificates from legacy browser trust stores'
+)
+options=('!strip' '!debug')
+install=dullahan.install
+
+package() {
+  local checkout=${DULLAHAN_SOURCE:?Use packaging/arch/build-head from the Dullahan checkout}
+  "$checkout/packaging/stage-head" "$pkgdir/usr"
+  install -Dm644 "$checkout/packaging/repositories/dullahan.conf" "$pkgdir/etc/pacman.d/dullahan.conf"
+}

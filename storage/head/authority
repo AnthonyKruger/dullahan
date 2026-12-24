@@ -1,0 +1,99 @@
+# Sourced by the private installer and the one-request USB gate.
+# Only the public key, active slot bank and retry state live outside LUKS.
+valid_public() {
+    [ "${#1}" = 68 ] && printf '%s\n' "$1" | busybox grep -Eq '^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]+$'
+}
+valid_secret() {
+    [ "${#1}" = 64 ] && case "$1" in *[!0-9a-f]*) return 1;; esac
+}
+token() {
+    cryptsetup token export --token-id 0 "$target"
+}
+persist() {
+    encoded=$(printf '%s' "$public" | busybox tr / _)
+    record="{\"type\":\"dullahan-v6\",\"keyslots\":[],\"state\":\"$encoded $bank $auth $recovery\"}"
+    printf '%s' "$record" >"$work/token"
+    cryptsetup token import --token-id 0 "$@" --json-file "$work/token" "$target"
+    loaded=$(token)
+    [ "$loaded" = "$record" ]
+}
+save() { persist --token-replace; }
+load() {
+    record=$(token)
+    fields=$(printf '%s\n' "$record" | busybox sed -n 's/^{"type":"dullahan-v6","keyslots":\[\],"state":"\([A-Za-z0-9_+ -]*\)"}$/\1/p')
+    set -- $fields
+    [ "$#" = 8 ] && [ "$fields" = "$*" ] || exit 1
+    public=$(printf '%s' "$1" | busybox tr _ /)
+    valid_public "$public" || exit 1
+    case "$2" in 0|2) bank=$2;; *) exit 1;; esac
+    for count in "$3" "$6"; do
+        case "$count" in [0-9]|1[0-5]) ;; *) exit 1;; esac
+    done
+    for when in "$4" "$7"; do
+        printf '%s\n' "$when" | busybox grep -Eq '^(0|[1-9][0-9]{0,8})$'
+    done
+    for boot in "$5" "$8"; do
+        printf '%s\n' "$boot" | busybox grep -Eq '^(-|[0-9a-f-]{36})$'
+    done
+    auth="$3 $4 $5"
+    recovery="$6 $7 $8"
+}
+# Reserve before testing any credential. A new boot must wait the delay
+# from boot time. Neither wall clock nor Head input controls this clock.
+reserve() {
+    channel=$1
+    if [ "$channel" = recovery ]; then set -- $recovery; else set -- $auth; fi
+    case "$1" in
+        0) delay=0;; 1|2|3) delay=5;; 4|5) delay=30;; 6|7) delay=300;;
+        8|9) delay=1800;; 15) delay=86400;; *) delay=7200;;
+    esac
+    if [ "$channel" = auth ] && [ "$delay" -gt 30 ]; then delay=30; fi
+    id=$(cat /proc/sys/kernel/random/boot_id)
+    [ "${#id}" = 36 ]
+    read -r uptime idle </proc/uptime
+    now=${uptime%.*}
+    start=$2
+    if [ "$id" != "$3" ]; then start=0; fi
+    left=$((start + delay - now))
+    if [ "$left" -gt 0 ]; then echo "WAIT $left"; exit 1; fi
+    count=$1
+    if [ "$count" -lt 15 ]; then count=$((count+1)); fi
+    entry="$count $now $id"
+    if [ "$channel" = recovery ]; then recovery=$entry; else auth=$entry; fi
+    save
+}
+verify_slot() {
+    cryptsetup open --test-passphrase --type luks2 --key-slot "$1" --key-file "$2" "$target"
+}
+# Only retire the inactive bank after verifying a credential in the active
+# bank. This is also how a power cut during a transfer is completed.
+retire() {
+    cryptsetup luksDump "$target" >"$work/slots"
+    for slot in "$1" "$(($1+1))"; do
+        if busybox grep -q "^  $slot: luks2" "$work/slots"; then
+            cryptsetup luksKillSlot --batch-mode "$target" "$slot"
+        fi
+    done
+    cryptsetup luksDump "$target" >"$work/slots"
+    if busybox grep -Eq "^  ($1|$(($1+1))): luks2" "$work/slots"; then exit 1; fi
+}
+add_slot() {
+    cryptsetup luksAddKey --batch-mode --pbkdf argon2id --pbkdf-memory 65536 \
+        --pbkdf-parallel 2 --pbkdf-force-iterations 4 --key-file "$work/current" \
+        --key-slot "$1" "$target" "$2"
+    verify_slot "$1" "$2"
+}
+rotate() {
+    verify_slot "$((bank+1))" "$work/current"
+    [ "$role" != server ] || /run/ssh-access stop
+    other=$((2-bank))
+    retire "$other"
+    add_slot "$other" "$work/owner"
+    add_slot "$((other+1))" "$work/rescue"
+    public=$proposed
+    bank=$other
+    auth='0 0 -'
+    recovery='0 0 -'
+    save
+    retire "$((2-bank))"
+}

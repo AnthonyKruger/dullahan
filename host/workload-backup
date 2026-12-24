@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Copy a prepared workload archive over the paired steward SFTP connection."""
+
+import argparse
+import tarfile
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from recovery import ARCHIVE, CHECKSUM, check_bundle, digest, rehearse, stock
+from serverctl import Client
+
+REMOTE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.tar\.gz")
+
+
+def batch(client, directory, commands):
+    argv = client.shell(sftp=True)
+    subprocess.run(
+        [argv[0], "-b", "-", *argv[1:]],
+        input=("\n".join(commands) + "\n").encode(),
+        cwd=directory,
+        stdout=sys.stderr,
+        check=True,
+    )
+
+
+def pull(client, remote, bundle, expected):
+    if not REMOTE_NAME.fullmatch(remote):
+        raise ValueError("use a plain .tar.gz filename in the steward's home directory")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        raise ValueError("use the SHA-256 printed by the Body export")
+    bundle.mkdir(mode=0o700)
+    try:
+        archive = bundle / ARCHIVE
+        batch(client, bundle, [f"get {remote} {ARCHIVE}"])
+        archive.chmod(0o600)
+        received = digest(archive)
+        if received != expected.lower():
+            raise ValueError("download checksum does not match the Body export")
+        (bundle / CHECKSUM).write_text(f"{received}  {ARCHIVE}\n")
+    except BaseException:
+        shutil.rmtree(bundle)
+        raise
+
+
+def push(client, bundle):
+    expected = check_bundle(bundle)
+    with tempfile.TemporaryDirectory(
+        prefix=".dullahan-restore-", dir=bundle.absolute().parent
+    ) as tmp:
+        directory = Path(tmp)
+        copy = directory / ARCHIVE
+        shutil.copyfile(bundle / ARCHIVE, copy)
+        copy.chmod(0o600)
+        if expected != f"{digest(copy)}  {ARCHIVE}\n":
+            raise ValueError("backup checksum mismatch")
+        remote = f"restore-{secrets.token_hex(12)}.tar.gz"
+        partial = remote + ".partial"
+        try:
+            batch(
+                client,
+                directory,
+                [
+                    f"put {ARCHIVE} {partial}",
+                    f"chmod 600 {partial}",
+                    f"rename {partial} {remote}",
+                ],
+            )
+        except subprocess.CalledProcessError:
+            try:
+                batch(client, directory, [f"-rm {partial}"])
+            except (OSError, subprocess.CalledProcessError):
+                print(f"Could not clean up {partial} on the Body", file=sys.stderr)
+            raise
+    return remote
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", type=Path)
+    commands = parser.add_subparsers(dest="action", required=True)
+    download = commands.add_parser(
+        "pull", help="Download an archive and write its checksum"
+    )
+    download.add_argument(
+        "--sha256", required=True, help="SHA-256 printed by the Body export"
+    )
+    download.add_argument("remote")
+    download.add_argument("bundle", type=Path)
+    upload = commands.add_parser(
+        "push", help="Verify a bundle and stage it on the Body"
+    )
+    upload.add_argument("bundle", type=Path)
+    for name in ("verify", "rehearse", "stock-check", "stock-register"):
+        offline = commands.add_parser(name)
+        offline.add_argument("bundle", type=Path)
+        if name == "stock-register":
+            offline.add_argument(
+                "--trust-original",
+                required=True,
+                action="store_true",
+                help="Pin a trusted initial backup to this Body once",
+            )
+        if name == "rehearse":
+            offline.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.action in ("stock-register", "stock-check"):
+            if not args.profile:
+                parser.error(
+                    "Stock operations require --profile PATH to the paired server profile"
+                )
+            register = args.action == "stock-register"
+            count = stock(args.bundle, args.profile.absolute(), register=register)
+            print(
+                "Registered" if register else "Verified",
+                count,
+                "RH3 images for this Body. Restore untested.",
+            )
+            return
+        if args.action in ("verify", "rehearse"):
+            print(rehearse(args.bundle, getattr(args, "destination", None)))
+            return
+        if not args.profile:
+            parser.error("pull and push need a paired --profile")
+        client = Client(args.profile)
+        if args.action == "pull":
+            pull(client, args.remote, args.bundle, args.sha256)
+            print(args.bundle)
+        else:
+            print(push(client, args.bundle))
+    except (
+        OSError,
+        EOFError,
+        tarfile.TarError,
+        ValueError,
+        subprocess.CalledProcessError,
+    ) as error:
+        parser.exit(1, f"Dullahan: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
