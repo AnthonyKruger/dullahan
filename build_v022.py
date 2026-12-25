@@ -67,7 +67,7 @@ def build(zig):
         reference,
         args,
         files,
-        "v0.22 RH3 development image with the charging recheck, see docs/v0.22.md",
+        "v0.22 RH3 development image with the charging recheck, see docs/build.md",
     )
 
 

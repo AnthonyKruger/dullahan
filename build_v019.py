@@ -74,7 +74,7 @@ def build():
         ref,
         args,
         files,
-        "v0.19 RH3 Debian systemd development image, see docs/v0.19.md",
+        "v0.19 RH3 Debian systemd development image, see docs/build.md",
     )
 
 

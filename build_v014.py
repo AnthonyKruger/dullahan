@@ -128,7 +128,7 @@ busybox chmod 700 "$root/run/dullahan/manager"''',
         ref,
         args,
         files,
-        "v0.14 RH3 development image, read-only console telemetry, see docs/v0.14.md",
+        "v0.14 RH3 development image, read-only console telemetry, see docs/build.md",
     )
 
 

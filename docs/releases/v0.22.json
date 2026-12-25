@@ -1,6 +1,6 @@
 {
   "device": "Armor 8 Pro RH3 V3.05",
-  "status": "v0.22 RH3 development image with the charging recheck, see docs/v0.22.md",
+  "status": "v0.22 RH3 development image with the charging recheck, see docs/build.md",
   "stock": {
     "boot_a.img": "d43df845e65b680f7bceaa677b66f4c7e5c39d3dd90099c2a9016b20081a4623",
     "dtbo_a.img": "0612f0b6e635f4715fda1b1a26435ad2275ef54b68fa15e4280654d1b893142a"

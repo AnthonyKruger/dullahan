@@ -68,7 +68,7 @@ unset rest
         ref,
         args,
         files,
-        "v0.21 RH3 development image, Wi-Fi-scoped firewall rules, see docs/v0.21.md",
+        "v0.21 RH3 development image, Wi-Fi-scoped firewall rules, see docs/build.md",
     )
 
 

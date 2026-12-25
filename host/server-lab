@@ -24,11 +24,13 @@ def main():
         parser.error("Use letters and digits only.")
     os.chdir(ROOT)
     os.umask(0o077)
+    if not (ROOT / "tests/server_vm.py").is_file():
+        parser.error("This historical lab requires the separate VM harness. See docs/build.md.")
     home = ROOT / "build/server"
     vm = home / ("vm-" + args.name)
     for artifact in ("manager", "debian.tar", "debian.sha256", "../v0.21/boot/ramdisk"):
         if not (home / artifact).is_file():
-            parser.error("Build the development kit first. See docs/v0.21.md.")
+            parser.error("Build the development kit first. See docs/build.md.")
     mode = "run" if vm.exists() else "new"
     proc = subprocess.Popen(
         [

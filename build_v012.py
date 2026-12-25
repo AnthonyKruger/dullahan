@@ -59,7 +59,7 @@ def build():
         ref,
         args,
         files,
-        "v0.12 development server, see docs/v0.12.md for the RH3 trial",
+        "v0.12 development server, see docs/build.md",
     )
 
 

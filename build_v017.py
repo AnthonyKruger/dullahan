@@ -124,7 +124,7 @@ for file in manager $required host head.pub; do""",
         ref,
         args,
         files,
-        "v0.17 RH3 development image, SSH management and LAN recovery, see docs/v0.17.md",
+        "v0.17 RH3 development image, SSH management and LAN recovery, see docs/build.md",
     )
 
 

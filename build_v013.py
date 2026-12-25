@@ -123,7 +123,7 @@ busybox cmp /lib/v013-{name} /newroot/run/ssh-{name}
     ):
         put(name, replace(files[name].data, old, new))
     pack(WORK, OUT, original, manifest, ref, args, files,
-         "v0.13 RH3 dual-band development image, see docs/v0.13.md")
+         "v0.13 RH3 dual-band development image, see docs/build.md")
 
 
 if __name__ == "__main__":

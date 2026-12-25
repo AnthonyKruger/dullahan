@@ -35,3 +35,11 @@ signing or upload is part of these steps.
 The historical RH3 boot recipes require separately obtained device inputs
 and earlier images. Reference checksums are included for integrity checks.
 They do not authorize redistribution or prove hardware compatibility.
+
+## Historical development records
+
+The versioned JSON files describe earlier development images and their
+integrity checks. They are not downloadable releases. The historical
+`host/server-lab` launcher depends on a separate VM harness and a local
+Debian root filesystem. Neither is included in this source preview.
+Use the tests above for a standalone checkout.

@@ -131,3 +131,76 @@ class StockTest(unittest.TestCase):
         img.write_bytes(b"short")
         with self.assertRaisesRegex(ValueError, "size"):
             recovery._read_image(img, 4194304)
+
+
+class StockLayoutTest(unittest.TestCase):
+    def tables(self, change_size=False):
+        import csv
+        import struct
+        import zlib
+
+        entries = bytearray(16384)
+        with recovery.PINS.with_name("live-partition-table.csv").open() as stream:
+            for i, row in enumerate(csv.DictReader(stream)):
+                start = int(row["start_bytes"]) // 4096
+                count = int(row["size_bytes"]) // 4096
+                if i == 1 and change_size:
+                    count -= 1
+                struct.pack_into(
+                    "<16s16sQQQ72s",
+                    entries,
+                    128 * i,
+                    b"fixture-type",
+                    i.to_bytes(16, "little"),
+                    start,
+                    start + count - 1,
+                    0,
+                    row["partition"].encode("utf-16-le"),
+                )
+        result = []
+        for offset, start, current, other, lba in [
+            (4096, 8192, 1, 31240191, 2),
+            (28672, 0, 31240191, 1, 31240184),
+        ]:
+            table = bytearray(32768)
+            table[start : start + len(entries)] = entries
+            struct.pack_into(
+                "<8sIIIIQQQQ16sQIII",
+                table,
+                offset,
+                b"EFI PART",
+                65536,
+                92,
+                0,
+                0,
+                current,
+                other,
+                34,
+                31240183,
+                b"sample disk",
+                lba,
+                128,
+                128,
+                zlib.crc32(entries),
+            )
+            struct.pack_into(
+                "<I", table, offset + 16, zlib.crc32(table[offset : offset + 92])
+            )
+            result.append(table)
+        return result
+
+    def test_layout_crc_and_consistency(self):
+        primary, secondary = self.tables()
+        recovery._check_layout(primary, secondary)
+        primary[4096 + 56] ^= 1
+        with self.assertRaisesRegex(ValueError, "CRC"):
+            recovery._check_layout(primary, secondary)
+        primary[4096 + 56] ^= 1
+        secondary[16] ^= 1
+        with self.assertRaisesRegex(ValueError, "CRC"):
+            recovery._check_layout(primary, secondary)
+        modified, backup = self.tables(change_size=True)
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            recovery._check_layout(primary, backup)
+        with self.assertRaisesRegex(ValueError, "layout"):
+            recovery._check_layout(modified, backup)
