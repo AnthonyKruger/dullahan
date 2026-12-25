@@ -1,7 +1,7 @@
 # Supported phones
 
 Dullahan has been tested on **one Ulefone Armor 8 Pro RH3**. Support is
-experimental. There is no public installer yet.
+experimental. The Head installer runs on a Linux PC. No phone installer is included.
 
 | Phone | Board | Stock firmware tested | Status |
 | --- | --- | --- | --- |

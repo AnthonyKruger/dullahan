@@ -15,6 +15,20 @@ python3 host/console.py --demo
 
 The demo uses simulated data. It needs no handset or signing material.
 
+## Install the Head on Linux
+
+[Download v0.28-1 and verify its signature](https://docs.dullahanlinux.com/).
+We tested the x86-64 packages on Arch Linux, Debian 13 and Fedora 45.
+Your distribution supplies Python, Qt and PySide6. Installation adds a
+signed package repository. Arch grants system-wide trust to the signing
+key. Verify the certificate against [the pinned SHA-256](packaging/check-keyring)
+before installing. If a signature fails, stop and check your downloads.
+
+Run `dullahan-console --demo` to explore the console without a phone.
+The ARM64 update is for an existing paired Body. This release does not
+include a phone installer, firmware or a recovery image. Do not flash
+the manager package to a phone.
+
 ## Review the source
 
 - [Build and test](docs/build.md) covers the ARM64 manager and Linux packages.
@@ -23,9 +37,8 @@ The demo uses simulated data. It needs no handset or signing material.
 - [Head](host/) contains the console, pairing and maintenance tools.
 - [Body](server/) contains the manager, dashboard and service launcher.
 
-This is a development snapshot, not an installer release. Do not flash
-hardware or enable package repositories from this checkout. Firmware,
-device backups and signing material are excluded. Binary distribution is pending a separate review.
+See the [build instructions](docs/build.md) to build from source.
+Use the source tag that matches your package version.
 
 ## License
 

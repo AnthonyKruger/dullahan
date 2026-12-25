@@ -21,6 +21,8 @@ unprivileged user. The nFPM build tool is pinned in packaging/linux/artifacts.
 The Head embeds
 a public verification certificate. An operator must supply the reviewed
 binary public certificate at packaging/repositories/release.gpg locally.
+For v0.28-1, download the [public certificate](https://packages.dullahanlinux.com/releases/v0.28-1/dullahan-release.gpg)
+and save it under that filename. Run `packaging/check-keyring` before building.
 Never provide secret keys. The certificate is intentionally untracked.
 The package scripts reject a missing or mismatched digest.
 
@@ -67,5 +69,5 @@ They do not authorize redistribution or prove hardware compatibility.
 The versioned JSON files describe earlier development images and their
 integrity checks. They are not downloadable releases. The historical
 `host/server-lab` launcher depends on a separate VM harness and a local
-Debian root filesystem. Neither is included in this source preview.
+Debian root filesystem. Neither is included in this release.
 Use the tests above for a standalone checkout.
