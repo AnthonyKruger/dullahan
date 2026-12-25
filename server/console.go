@@ -14,7 +14,7 @@ import (
 	"golang.org/x/net/netutil"
 )
 
-//go:embed web/index.html web/console.css web/console.js web/theme.js web/*.woff2 web/OFL.txt
+//go:embed web/index.html web/console.css web/console.js web/theme.js web/*.woff2 web/OFL.txt web/licenses.txt
 var site embed.FS
 
 var serverName = regexp.MustCompile("^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$")
@@ -64,7 +64,8 @@ func (c *webConsole) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	path := r.URL.Path
 	mime := map[string]string{"/": "text/html; charset=utf-8", "/console.js": "text/javascript", "/theme.js": "text/javascript", "/console.css": "text/css",
-		"/Zen-Medium.woff2": "font/woff2", "/Zen-Bold.woff2": "font/woff2", "/OFL.txt": "text/plain; charset=utf-8"}[path]
+		"/Zen-Medium.woff2": "font/woff2", "/Zen-Bold.woff2": "font/woff2", "/OFL.txt": "text/plain; charset=utf-8",
+		"/licenses.txt": "text/plain; charset=utf-8"}[path]
 	if mime != "" {
 		if path == "/" {
 			path = "/index.html"

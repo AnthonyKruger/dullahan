@@ -31,8 +31,7 @@ install -Dm644 "$checkout/docs/live-partition-table.csv" "$runtime/docs/live-par
 install -Dm644 "$checkout/LICENSE" "$prefix/share/licenses/dullahan-head/LICENSE"
 touch "$runtime/.packaged"
 
-cp -a "${DULLAHAN_RUNTIME:?Missing private runtime}/python" "$runtime/python"
-sed -i '1c #!/usr/lib/dullahan-head/python/bin/python3.13 -EsB' \
+sed -i '1c #!/usr/bin/python3 -EsB' \
   "$runtime/host/dullahan" "$runtime/host/console.py" "$runtime/host/workload-backup"
 install -Dm644 "$checkout/packaging/arch/dullahan-head.desktop" \
   "$prefix/share/applications/dullahan-head.desktop"

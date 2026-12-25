@@ -5,7 +5,7 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 dest=${1:?Expected a fresh runtime directory}
 cache=${DULLAHAN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/dullahan}
 mkdir -p "$cache"
-wheels=()
+
 while read -r digest url; do
     file="$cache/${url##*/}"
     if [[ ! -f $file ]]; then
@@ -17,23 +17,8 @@ while read -r digest url; do
         trap - EXIT
     fi
     echo "$digest  $file" | sha256sum -c -
-    case $file in
-        *.whl) wheels+=("$file") ;;
-        */cpython-*) python=$file ;;
-        */nfpm_*) nfpm=$file ;;
-    esac
+    [[ $file == */nfpm_*.tar.gz ]] || exit 1
+    nfpm=$file
 done < "$here/artifacts"
 mkdir -p "$dest"
 tar -xf "$nfpm" -C "$dest" nfpm
-tar -xf "$python" -C "$dest" python/bin/python3.13 python/lib/python3.13 python/lib/libpython3.13.so.1.0
-# Extract the two runtime wheels without generating build-machine paths or scripts.
-"$dest/python/bin/python3.13" -IB - "$dest/python/lib/python3.13/site-packages" "${wheels[@]}" <<'PY'
-import shutil, sys, zipfile
-from pathlib import Path
-
-site = Path(sys.argv[1])
-shutil.rmtree(site)
-for wheel in sys.argv[2:]:
-    with zipfile.ZipFile(wheel) as package:
-        package.extractall(site)
-PY

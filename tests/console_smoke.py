@@ -56,6 +56,8 @@ pending = list(PAGES)
 
 def check_battery():
     sample = window.property("power") or {}
+    if hasattr(sample, "toVariant"):
+        sample = sample.toVariant()
     history = window.property("chargeHistory")
     if hasattr(history, "toVariant"):
         history = history.toVariant()

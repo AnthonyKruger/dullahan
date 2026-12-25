@@ -5,8 +5,8 @@ pkgdesc='Dullahan desktop console and paired Body management tools with signed p
 arch=('x86_64')
 url='https://dullahanlinux.com'
 license=('GPL-3.0-only')
-depends=('gnupg' 'ca-certificates' 'glib2' 'fontconfig' 'freetype2' 'libglvnd' 'libxkbcommon-x11' 'xcb-util-cursor' 'xcb-util-wm' 'xcb-util-keysyms'
-         'wayland' 'krb5' 'dbus' 'gcc-libs' 'openssh' 'openssl' 'iproute2' 'xdg-utils' 'systemd>=256')
+depends=('python>=3.11' 'pyside6>=6.8' 'qt6-declarative' 'gnupg' 'ca-certificates'
+         'openssh' 'openssl' 'iproute2' 'xdg-utils' 'systemd>=256')
 optdepends=(
   'konsole: open the admin terminal and SFTP from the desktop'
   'sudo: request serial access when the login session has no USB ACL'

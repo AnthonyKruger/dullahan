@@ -11,18 +11,31 @@ case $revision in ''|*[!0-9]*) echo 'Expected a numeric package revision' >&2; e
 output=${1:-"$checkout/build/head-package"}
 mkdir -p -- "$output"
 output=$(CDPATH= cd -- "$output" && pwd)
-work=$(mktemp -d "$output/.build-head.XXXXXX")
+# makepkg records both the current directory and BUILDDIR in .BUILDINFO.
+work=$(mktemp -d /tmp/dullahan-arch.XXXXXXXX)
+mkdir "$work/packages"
 cleanup() {
     python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$work"
 }
 trap cleanup EXIT
 sed "s/^pkgrel=[0-9][0-9]*$/pkgrel=$revision/" "$checkout/packaging/arch/PKGBUILD" >"$work/PKGBUILD"
 grep -Fxq "pkgrel=$revision" "$work/PKGBUILD"
-if [ -z "${DULLAHAN_RUNTIME:-}" ]; then
-    export DULLAHAN_RUNTIME="$work/runtime"
-    "$checkout/packaging/linux/runtime" "$DULLAHAN_RUNTIME"
-fi
 cp "$checkout/packaging/arch/dullahan.install" "$work/"
 cd "$work"
-DULLAHAN_SOURCE="$checkout" PKGDEST="$output" BUILDDIR="$work" \
+PACKAGER="Dullahan Project <source@dullahan.invalid>" \
+    DULLAHAN_SOURCE="$checkout" PKGDEST="$work/packages" BUILDDIR="$work" \
     makepkg --clean --cleanbuild --nodeps
+
+# Inspect the finished archive before allowing it into the candidate set.
+set -- "$work"/packages/*.pkg.tar.zst
+test "$#" = 1 && test -f "$1" || exit 1
+bsdtar -xOf "$1" .BUILDINFO > "$work/info"
+bsdtar -xOf "$1" .PKGINFO > "$work/package"
+for file in "$work/info" "$work/package"; do
+    grep -Fxq 'packager = Dullahan Project <source@dullahan.invalid>' "$file"
+done
+grep -Fxq "builddir = $work" "$work/info"
+if grep -q '^startdir =' "$work/info"; then
+    grep -Fxq "startdir = $work" "$work/info"
+fi
+mv -- "$1" "$output/"

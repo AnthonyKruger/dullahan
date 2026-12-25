@@ -10,13 +10,13 @@ mkdir -p -- "$output"
 output=$(cd -- "$output" && pwd)
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
-export DULLAHAN_RUNTIME="$work/runtime"
-"$checkout/packaging/linux/runtime" "$DULLAHAN_RUNTIME"
+tools="$work/tools"
+"$checkout/packaging/linux/runtime" "$tools"
 "$checkout/packaging/arch/build-head" "$output" "$REVISION"
 cd "$work"
 "$checkout/packaging/stage-head" "$work/usr"
 cp "$checkout"/packaging/repositories/dullahan.* .
 gpg --batch --enarmor <"$checkout/packaging/repositories/release.gpg" | sed "s/ARMORED FILE/PUBLIC KEY BLOCK/g" >release.asc
 config="$checkout/packaging/linux/nfpm.yaml"
-"$DULLAHAN_RUNTIME/nfpm" package -f "$config" -p deb -t "$output/dullahan-head_${VERSION}-${REVISION}_amd64.deb"
-"$DULLAHAN_RUNTIME/nfpm" package -f "$config" -p rpm -t "$output/dullahan-head-$VERSION-$REVISION.x86_64.rpm"
+"$tools/nfpm" package -f "$config" -p deb -t "$output/dullahan-head_${VERSION}-${REVISION}_amd64.deb"
+"$tools/nfpm" package -f "$config" -p rpm -t "$output/dullahan-head-$VERSION-$REVISION.x86_64.rpm"

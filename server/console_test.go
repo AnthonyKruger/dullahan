@@ -36,6 +36,12 @@ func TestWebBoundary(t *testing.T) {
 			t.Fatal("missing asset", asset)
 		}
 	}
+	notices := call("GET", "/licenses.txt", "", "", 200)
+	for _, text := range []string{"GNU GENERAL PUBLIC LICENSE", "The Go Authors", "Keith Rarick", "SIL OPEN FONT LICENSE"} {
+		if !strings.Contains(notices, text) {
+			t.Errorf("missing notice %q", text)
+		}
+	}
 	call("GET", "/api/overview", "", "unexpected", 400)
 	call("GET", "/api/overview?", "", "", 400)
 	call("GET", "/api/%6fverview", "", "", 400)
