@@ -1,6 +1,6 @@
-# Dullahan Linux
+# DULLΛHΛN Linux
 
-Dullahan turns a retired phone into a battery-backed Debian server. The
+DULLΛHΛN turns a retired phone into a battery-backed Debian server. The
 **Head** is a Linux desktop console. The **Body** runs on the phone.
 The [supported phones list](docs/supported-phones.md) covers the tested
 Ulefone Armor 8 Pro RH3 variant and its limits.
@@ -29,7 +29,7 @@ device backups and signing material are excluded. Binary distribution is pending
 
 ## License
 
-Copyright 2026 Dullahan contributors. Dullahan's original source is licensed
+Copyright 2026 DULLΛHΛN contributors. DULLΛHΛN's original source is licensed
 under the [GNU General Public License, version 3 only](LICENSE)
 (`GPL-3.0-only`). It comes without warranty. The bundled Zen Kaku Gothic
 New fonts retain their [SIL Open Font License](server/web/OFL.txt).
