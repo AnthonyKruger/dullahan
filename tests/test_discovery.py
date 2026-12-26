@@ -173,6 +173,40 @@ class Rendezvous(unittest.TestCase):
             # SSH must leave from the address the Body just authorized.
             self.assertEqual(lan.locate(), ('192.168.0.12', '192.168.0.8'))
 
+    def test_background_signing_with_disposable_agent(self):
+        sock = self.d/'agent'
+        ask = self.d/'ask'
+        ask.write_text("#!/bin/sh\necho fixture\n")
+        ask.chmod(0o700)
+        key = self.d/'client'
+        sp.run(['ssh-keygen', '-p', '-P', '', '-N', 'fixture', '-f', key],
+               check=True, stdout=sp.DEVNULL)
+        with sp.Popen(['ssh-agent', '-D', '-a', sock], stdout=sp.DEVNULL) as agent:
+            try:
+                for _ in range(100):
+                    if sock.is_socket():
+                        break
+                    time.sleep(.01)
+                env = dict(SSH_AUTH_SOCK=str(sock), SSH_ASKPASS=str(ask),
+                           SSH_ASKPASS_REQUIRE='force', DULLAHAN_USE_SSH_AGENT='1')
+                with patch.dict(os.environ, env):
+                    pair = lan.Pair(self.d/'head', self.d)
+                    line = b'D9 FIND fixture\n'
+                    with self.assertRaisesRegex(lan.SigningError, 'ssh-add'):
+                        pair.sign(line)
+                    sp.run(['ssh-add', '-q', key], check=True, timeout=5,
+                           stdin=sp.DEVNULL, start_new_session=True)
+                    self.assertTrue(pair.sign(line).startswith(line+b'-----BEGIN SSH SIGNATURE'))
+                    os.environ['DULLAHAN_USE_SSH_AGENT'] = '0'
+                    with self.assertRaises(lan.SigningError):
+                        pair.sign(line)
+                    os.environ['DULLAHAN_USE_SSH_AGENT'] = '1'
+                    del os.environ['SSH_AUTH_SOCK']
+                    with self.assertRaises(lan.SigningError):
+                        pair.sign(line)
+            finally:
+                agent.terminate()
+
     def test_slow_verifier_is_a_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
             pair = lan.Pair(Path(tmp))

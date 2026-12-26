@@ -59,9 +59,19 @@ func (b *tail) Write(p []byte) (int, error) {
 func (b *tail) String() string { b.Lock(); defer b.Unlock(); return string(b.data) }
 
 func command(args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	return timedCommand(20*time.Minute, args...)
+}
+
+func readCommand(args ...string) (string, error) {
+	return timedCommand(8*time.Second, args...)
+}
+
+func timedCommand(timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	// A stalled helper may have left output pipes open in a descendant.
+	cmd.WaitDelay = time.Second
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LC_ALL=C.UTF-8", "DEBIAN_FRONTEND=noninteractive", "TERM=dumb"}
 	var out tail
 	cmd.Stdout = &out
@@ -131,21 +141,21 @@ func (m *manager) run(r request) (string, error) {
 	case "dashboard":
 		return snapshot(), nil
 	case "processes":
-		return command("ps", "-eo", "pid,user,pcpu,rss,etime,comm", "--sort=-rss")
+		return readCommand("ps", "-eo", "pid,user,pcpu,rss,etime,comm", "--sort=-rss")
 	case "storage":
-		return command("df", "-hT")
+		return readCommand("df", "-hT")
 	case "network":
-		return command("ip", "-s", "address")
+		return readCommand("ip", "-s", "address")
 	case "sockets":
-		return command("ss", "-tunap")
+		return readCommand("ss", "-tunap")
 	case "firewall":
-		return command("iptables-legacy", "-w", "5", "-L", "DULL_SERVICES", "-v", "-n")
+		return readCommand("iptables-legacy", "-w", "5", "-L", "DULL_SERVICES", "-v", "-n")
 	case "users":
-		return command("getent", "passwd")
+		return readCommand("getent", "passwd")
 	case "groups":
-		return command("getent", "group")
+		return readCommand("getent", "group")
 	case "logs":
-		return command("tail", "-n", "250", state+"audit")
+		return readCommand("tail", "-n", "250", state+"audit")
 	case "services":
 		return "", nil
 	}

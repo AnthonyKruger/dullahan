@@ -34,8 +34,13 @@ def interfaces():
                 yield local
 
 
+class SigningError(ValueError):
+    """Safe to display even when the signer wrote diagnostics."""
+
+
 class Pair:
     def __init__(self, directory, owner=None):
+        self.background = owner is not None
         owner = owner or head.PROFILE
         head.check(owner, True)
         self.key = owner/'client'
@@ -49,8 +54,24 @@ class Pair:
         self.signature = directory/'signature'
 
     def sign(self, line):
-        signature = sp.check_output(['ssh-keygen', '-q', '-Y', 'sign', '-n', NAMESPACE,
-                                     '-f', self.key], input=line+self.suffix)
+        env = os.environ.copy()
+        if head.paired_agent() == "IdentityAgent=none":
+            env.pop("SSH_AUTH_SOCK", None)
+        if self.background:
+            env["SSH_ASKPASS_REQUIRE"] = "never"
+        try:
+            signature = sp.check_output(
+                ["ssh-keygen", "-q", "-Y", "sign", "-n", NAMESPACE, "-f", self.key],
+                input=line+self.suffix, env=env, start_new_session=self.background,
+                stderr=sp.DEVNULL if self.background else None,
+                timeout=5 if self.background else 60,
+            )
+        except (OSError, sp.SubprocessError) as exc:
+            raise SigningError(
+                "Could not sign discovery. Check the paired key. For a protected key, "
+                "load it with ssh-add and start the Head with DULLAHAN_USE_SSH_AGENT=1 "
+                "and the agent's SSH_AUTH_SOCK."
+            ) from exc
         return line + signature
 
     def verified(self, data, line):

@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory() as d:
     env = dict(os.environ, XDG_CONFIG_HOME=d)
     result = sp.check_output([root/"host/dullahan", "identity"], env=env, text=True)
     assert head.fingerprint(old) in result and head.fingerprint(client) in result
-    with patch.object(head.sp, "call", return_value=255) as ssh:
+    with patch.dict(os.environ, DULLAHAN_USE_SSH_AGENT="0"), patch.object(head.sp, "call", return_value=255) as ssh:
         assert head.connect("192.168.1.3") == 255
         assert not (head.PROFILE / "address").exists()
         args = ssh.call_args.args[0]

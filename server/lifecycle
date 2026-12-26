@@ -13,7 +13,7 @@
         read -r owner ssid rest </srv/.network/profile
         if [ "$1" = server-on ]; then
             case "$2" in ''|*[!0-9.]*) exit 1;; esac
-            [ -f /run/wifi/managed ] && [ "$owner" = "$(cat /run/paired-head)" ]
+            [ -f /run/wifi/managed ] && [ "$owner" = "$(cat /run/paired-head)" ] || exit 1
             same_lan "$local_ip" "$local_ip" "$2" || exit 1
             if [ -s "$kit/admin.pub" ] && alive; then
                 read -r prior allowed <"$runtime/address"

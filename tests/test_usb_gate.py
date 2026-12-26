@@ -71,6 +71,21 @@ class SerialGate(unittest.TestCase):
             self.gate(self.fd, b"END", 0.2, os.write)
         self.assertEqual(self.read(), b"\r\r")
 
+    def test_interrupted_recovery_preserves_pending_profile(self):
+        with (
+            patch.object(ownership, "private_terminal"),
+            patch("getpass.getpass", return_value=ownership.encode("a" * 64)),
+            patch("builtins.input", return_value="y"),
+            patch("builtins.print"),
+            patch.object(ownership, "prepare", return_value=("public", "b"*64, "c"*64)),
+            patch.object(ownership, "request", side_effect=TimeoutError()) as request,
+            patch.object(ownership, "activate") as activate,
+            self.assertRaisesRegex(ValueError, "dullahan resume"),
+        ):
+            ownership.usb("recover", None, None, lambda: os.dup(self.fd), os.write, self.gate)
+        request.assert_called_once()
+        activate.assert_not_called()
+
     def test_unknown_result_never_replayed(self):
         os.write(self.master, b"D6 " + b"a" * 64 + b"\n")
 

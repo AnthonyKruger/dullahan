@@ -87,6 +87,12 @@ else
     printf '\n'
     case "$pass" in *[!\ -~]*) echo 'Use printable ASCII.'; exit 2;; esac
     [ "${#pass}" -ge 8 ] && [ "${#pass}" -le 63 ] || { echo 'Expected 8 to 63 characters.'; exit 2; }
+    # The supplicant can treat # after an embedded quote as a comment.
+    # Backslashes in a normal quoted PSK are literal. Do not double them.
+    case "$pass" in *'"'*'#'*)
+        echo 'Ambiguous password for temporary Wi-Fi. A paired Head can use dullahan usb wifi save.'
+        exit 2;;
+    esac
     key="\"$pass\""
     unset pass
 fi

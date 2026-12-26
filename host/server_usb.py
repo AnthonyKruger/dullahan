@@ -1,10 +1,12 @@
 """Signed server USB commands. Only usable after a normal paired storage unlock."""
 
 import hashlib
+import io
 import json
 import os
 import re
 import select
+import stat
 import sys
 import tarfile
 import tempfile
@@ -19,6 +21,77 @@ import saved_wifi
 import serverctl
 
 DISABLED_DASHBOARD = b'{"Pending":true}'
+
+
+ROOTFS_PIN = Path(__file__).resolve().parents[1] / "docs/releases/debian-arm64.sha256"
+
+
+def rootfs_digest():
+    # Only the installed Head supplies the pin. The artifact directory is untrusted.
+    match = re.fullmatch(rb"([a-f0-9]{64})  debian[.]tar\n", ROOTFS_PIN.read_bytes())
+    if not match:
+        raise ValueError("Invalid Head Debian rootfs pin")
+    return match[1].decode("ascii")
+
+
+def add_bytes(archive, name, data):
+    member = tarfile.TarInfo(name)
+    member.mode, member.size = 0o600, len(data)
+    archive.addfile(member, io.BytesIO(data))
+
+
+def add_debian(archive, work):
+    expected = rootfs_digest()
+    fd = os.open(work / "debian.tar", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as src:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 8192 * 65536:
+            raise ValueError(
+                "Expected a regular Debian archive within the USB size limit"
+            )
+        # Hash the exact stream consumed by tar, including during concurrent writes.
+        digest = hashlib.sha256()
+
+        class Reader:
+            def read(self, count):
+                data = src.read(count)
+                digest.update(data)
+                return data
+
+        member = tarfile.TarInfo("debian.tar")
+        member.mode, member.size = 0o600, info.st_size
+        archive.addfile(member, Reader())
+        if digest.hexdigest() != expected:
+            raise ValueError(
+                "Debian archive does not match the trusted Head rootfs pin"
+            )
+    add_bytes(archive, "digest", expected.encode("ascii"))
+
+
+def add_kit(archive, kit, action):
+    # The Body reads only this fixed USTAR layout. Never recurse into a local tree.
+    names = {"admin.pub", "enter", "manager"}
+    if action in ("install", "adopt"):
+        names.update(("host", "host.pub", "head.pub"))
+    if action == "install":
+        names.add("console.initial")
+    if {p.name for p in kit.iterdir()} != names:
+        raise ValueError("Unexpected manager kit contents")
+    directory = tarfile.TarInfo("kit")
+    directory.type, directory.mode = tarfile.DIRTYPE, 0o700
+    archive.addfile(directory)
+    for name in sorted(names):
+        path = kit / name
+        limit = {"manager": 12 << 20, "enter": 1 << 20}.get(name, 16384)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+                raise ValueError("Invalid manager kit member")
+            data = stream.read(limit + 1)
+            if len(data) != info.st_size:
+                raise ValueError("Manager kit member changed size")
+            add_bytes(archive, "kit/" + name, data)
 
 
 def bundle(
@@ -51,29 +124,22 @@ def bundle(
         f"Body manager {version} from {package} (SHA-256 {package_digest})",
         file=sys.stderr,
     )
-    if action == "install":
-        digest = (work / "debian.sha256").read_text().split()[0]
-        with (work / "debian.tar").open("rb") as src:
-            if hashlib.file_digest(src, "sha256").hexdigest() != digest:
-                raise ValueError("Debian archive digest mismatch")
-        (temp / "digest").write_text(digest)
-    if action == "update":
-        kit.mkdir(mode=0o700)
-        (kit / "admin.pub").write_bytes(management.admin_public(profile))
-    elif action in ("install", "adopt"):
-        serverctl.provision(profile, kit, address, owner=head.PROFILE)
-    else:
-        raise ValueError("Unexpected server kit type")
-    if action == "install":
-        (kit / "console.initial").write_bytes(DISABLED_DASHBOARD)
-    for name, data in files.items():
-        (kit / name).write_bytes(data)
     path = temp / "server.tar"
     with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as archive:
-        archive.add(kit, "kit")
         if action == "install":
-            archive.add(work / "debian.tar", "debian.tar")
-            archive.add(temp / "digest", "digest")
+            add_debian(archive, work)
+        if action == "update":
+            kit.mkdir(mode=0o700)
+            (kit / "admin.pub").write_bytes(management.admin_public(profile))
+        elif action in ("install", "adopt"):
+            serverctl.provision(profile, kit, address, owner=head.PROFILE)
+        else:
+            raise ValueError("Unexpected server kit type")
+        if action == "install":
+            (kit / "console.initial").write_bytes(DISABLED_DASHBOARD)
+        for name, data in files.items():
+            (kit / name).write_bytes(data)
+        add_kit(archive, kit, action)
     with path.open("ab") as out:
         out.write(bytes(-out.tell() % 65536))
     size = path.stat().st_size // 65536
@@ -117,15 +183,41 @@ def identity_id(profile, legacy=False):
     ).hexdigest()
 
 
+def body_version(status):
+    versions = [line for line in status if line.startswith(b"body=")]
+    if len(versions) != 1:
+        raise ValueError("Expected exactly one Body version in server status")
+    return versions[0]
+
+
 def check_pair(profile, public, status):
     head.check(profile, True)
     if (profile / "head.pub").read_bytes().strip() != public:
         raise ValueError("Management identity mismatch")
-    if not any(v in status for v in (b"body=v0.10", b"body=v0.11")) and (
-        b"owner=paired" not in status
-        or b"client_sha256="
-        + identity_id(profile, b"transport=ssh" not in status).encode()
-        not in status
+    version = body_version(status)
+    owners = [line for line in status if line.startswith(b"owner=")]
+    clients = [line for line in status if line.startswith(b"client_sha256=")]
+    transports = [line for line in status if line.startswith(b"transport=")]
+    if transports not in ([], [b"transport=ssh"]):
+        raise ValueError("Ambiguous or missing Body status")
+    if version in (b"body=v0.10", b"body=v0.11"):
+        # Only an original certificate profile can use the pre-binding protocol.
+        if (
+            owners
+            or clients
+            or transports
+            or (profile / "admin.pub").exists()
+            or not (profile / "head.crt").is_file()
+        ):
+            raise ValueError("Legacy Body status conflicts with server credentials")
+        return
+    if (
+        owners != [b"owner=paired"]
+        or len(clients) != 1
+        or (
+            clients[0]
+            != b"client_sha256=" + identity_id(profile, not transports).encode()
+        )
     ):
         raise ValueError("Wrong server credentials. Check server status and adoption.")
 
@@ -202,14 +294,15 @@ def command(
             .split(b"running=no")[0]
             .splitlines()
         )
-        if not {b"body=v0.19", b"body=v0.21", b"body=v0.22"}.intersection(
-            status
-        ) and action not in (
-            "on",
-            "rollback",
-        ):
+        if body_version(status) not in (
+            b"body=v0.19",
+            b"body=v0.21",
+            b"body=v0.22",
+            b"body=v0.29",
+            b"body=v0.30",
+        ) and action not in ("on", "rollback"):
             raise ValueError(
-                "Install a systemd-capable boot image (v0.19, v0.21 or v0.22) before transferring the manager."
+                "Install a systemd-capable boot image (v0.19, v0.21, v0.22, v0.29 or v0.30) before transferring the manager."
             )
         if action in ("adopt", "update", "rollback"):
             if b"installed=yes" not in status:
@@ -298,7 +391,8 @@ def command(
         if b"installed=no" not in status:
             raise ValueError("A server is already installed")
         print(
-            "Development build. The trusted USB cable will carry private service keys."
+            "The Head will verify debian.tar against its pinned Debian build.\n"
+            "The trusted USB cable will carry private service keys."
         )
         if input("Install Debian on this unlocked Body? [y/N] ").lower() != "y":
             raise ValueError("Cancelled")

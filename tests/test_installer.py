@@ -43,6 +43,11 @@ class Wizard(unittest.TestCase):
     def test_v05_preflight(self):
         self.assertEqual(self.trial([],[],[],True,'v0.5'),[])
 
+    def test_v06_cancel_before_enrollment(self):
+        with patch("ownership.answers") as enroll:
+            self.assertEqual(self.trial(["NO"], [], [], version="v0.6"), [])
+            enroll.assert_not_called()
+
     def test_v06_encrypted_enrollment(self):
         import ownership
         public, owner, code = 'A'*68, 'b'*64, 'c'*64

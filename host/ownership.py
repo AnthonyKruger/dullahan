@@ -198,7 +198,10 @@ def request(fd, send, wait, action, arg='-', payload='', wifi=None):
         reply = wait(fd, END, 90)
     delay = re.search(rb'^WAIT ([0-9]+)$', reply, re.M)
     if delay:
-        raise ValueError(f'Body cooldown. Retry after {int(delay[1])} seconds.')
+        hint = ' Keep the Body powered on.'
+        if action == 'recover':
+            hint += ' Keep both security keys. Paired boot has a separate counter.'
+        raise ValueError(f'Body cooldown. Retry after {int(delay[1])} seconds.' + hint)
     if not reply.endswith(b'DONE\n'):
         if action == 'wifi-undo':
             if b'Run wifi disconnect first.' in reply.splitlines():
@@ -333,6 +336,13 @@ def usb(mode, action, value, open_port, send, wait):
             reply = saved_wifi.remember(request, fd, send, wait, five=action == 'wifi-save5')
         else:
             reply = request(fd, send, wait, action, arg, payload, join if action == 'wifi' else None)
+    except OSError as exc:
+        if mode == 'recover':
+            raise ValueError(
+                'Transfer unconfirmed. Keep both security keys and run dullahan resume '
+                'on this Head before starting another recovery.'
+            ) from exc
+        raise
     finally:
         os.close(fd)
     if mode in ('recover', 'resume'):

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Offline source checks after installing dependencies. No release credentials.
+set -eu
+cd "$(dirname "$0")/.."
+export PYTHONPATH=.:host:tests PYTHONDONTWRITEBYTECODE=1 QT_QPA_PLATFORM=offscreen
+export GOTOOLCHAIN=local GOPROXY=off
+unset SSH_AUTH_SOCK DULLAHAN_USE_SSH_AGENT DULLAHAN_CHECK_BATTERY
+python3 -m unittest discover -s tests
+python3 tests/console_smoke.py
+python3 tests/maintenance_smoke.py
+(cd server && go test -race ./... && go vet ./...)

@@ -1,5 +1,6 @@
 """No real USB, keyring or systemd interaction."""
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import socket
 import subprocess as sp
@@ -25,6 +26,58 @@ class AutoUnlock(unittest.TestCase):
         sp.run(['ssh-keygen', '-q', '-t', 'ed25519', '-C', '', '-N', '', '-f', directory/'client'], check=True)
         (directory/'client.pub').chmod(0o600)
         head.save('boot.sha256', b'1'*64)
+
+    def test_silent_console_gets_one_more_blank_wake(self):
+        left, right = socket.socketpair()
+        right.settimeout(2)
+
+        def body():
+            self.assertEqual(right.recv(1), b'\r')
+            self.assertEqual(right.recv(1), b'\r')
+            right.sendall(b'D6 '+b'f'*64+b'\n')
+            self.assertEqual(right.recv(7), b'cancel\r')
+            right.sendall(b'DONE\n')
+
+        with left, right, patch.object(auto.Gate, 'WAKE_TIMEOUT', 0.05), ThreadPoolExecutor(1) as pool:
+            peer = pool.submit(body)
+            self.assertFalse(auto.boot(left.fileno(), left.fileno()))
+            peer.result()
+
+    def test_partial_greeting_prevents_wake_retry(self):
+        left, right = socket.socketpair()
+        with left, right, patch.object(auto.Gate, 'WAKE_TIMEOUT', 0.01):
+            right.sendall(b'D')
+            right.shutdown(socket.SHUT_WR)
+            with self.assertRaisesRegex(ValueError, 'disconnected'):
+                auto.boot(left.fileno(), left.fileno())
+            self.assertEqual(right.recv(16), b'\r')
+
+    def test_probe_honours_and_refreshes_shared_console_delay(self):
+        left, right = socket.socketpair()
+        with left, right, tempfile.TemporaryDirectory() as runtime:
+            auto.Gate(runtime).completed()
+            right.sendall(b'D6 '+b'f'*64+b'\nDONE\n')
+            def consume_delay(_):
+                auto.Gate(runtime).stamp.unlink()
+
+            with patch('usb_gate.time.sleep', side_effect=consume_delay) as sleep, patch('builtins.print'):
+                auto.once(None, lambda *a, **kw: os.dup(left.fileno()), None, auto.Gate(runtime))
+                sleep.assert_called_once()
+                self.assertGreater(sleep.call_args.args[0], 0)
+                self.assertEqual(right.recv(16), b'\rcancel\r')
+                auto.Gate(runtime).settle()
+                self.assertEqual(sleep.call_count, 2)
+
+    def test_partial_greeting_timeout_never_replays(self):
+        left, right = socket.socketpair()
+        with left, right, patch.object(auto.select, 'select', side_effect=[
+            ([], [left.fileno()], []), ([left.fileno()], [], []),
+            ([left.fileno()], [], []), ([], [], []),
+        ]):
+            right.sendall(b'D')
+            with self.assertRaisesRegex(ValueError, 'handshake timed out'):
+                auto.boot(left.fileno(), left.fileno())
+            self.assertEqual(right.recv(16), b'\r')
 
     def test_no_downgrade(self):
         for response in (b'\n', b' D7\nKEY\n', b' D7\nWAIT 30\n'):
@@ -115,6 +168,24 @@ class AutoUnlock(unittest.TestCase):
             with patch.object(sp, 'check_output', side_effect=[b'2\n', scenario]):
                 self.assertEqual(auto.desktop(), scenario == flags)
 
+    def test_watch_signing_failure_is_actionable_and_redacted(self):
+        dev = ('/dev/ttyACM0', '1-9', '2', 3)
+        error = sp.CalledProcessError(1, ['ssh-keygen', 'private-path'], stderr=b'sensitive')
+        with (
+            patch.object(auto, 'attachment', side_effect=[dev, dev, KeyboardInterrupt()]),
+            patch.object(auto.time, 'sleep'), patch.object(cli, 'select'),
+            patch.object(auto, 'desktop', return_value=True),
+            patch.object(auto, 'once', side_effect=error) as once,
+            patch.object(os, 'access', return_value=True), patch('builtins.print') as output,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            auto.watch(None, None, None)
+        once.assert_called_once()
+        output.assert_called_once()
+        self.assertIn("SSH_AUTH_SOCK", str(output.call_args))
+        self.assertNotIn("private-path", str(output.call_args))
+        self.assertNotIn("sensitive", str(output.call_args))
+
     def test_watch_only_once_per_attachment(self):
         dev = ('/dev/ttyACM0', '1-9', '2', 3)
         events = [dev, dev, dev, None, dev, KeyboardInterrupt()]
@@ -122,5 +193,5 @@ class AutoUnlock(unittest.TestCase):
              patch.object(cli, 'select'), patch.object(auto, 'desktop', side_effect=[False, True, True]), \
              patch.object(auto, 'once', side_effect=ValueError) as once, patch.object(os, 'access', return_value=True):
             with self.assertRaises(KeyboardInterrupt):
-                auto.watch(None, None)
+                auto.watch(None, None, None)
             self.assertEqual(once.call_count, 2)

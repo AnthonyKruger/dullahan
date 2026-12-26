@@ -138,6 +138,13 @@ def connect(ip=None, status=False, source=None):
     return 0
 
 
+def paired_agent():
+    """Only the enrolled operator/steward identity may use an opted-in agent."""
+    if os.environ.get("DULLAHAN_USE_SSH_AGENT") == "1" and os.environ.get("SSH_AUTH_SOCK"):
+        return "IdentityAgent=SSH_AUTH_SOCK"
+    return "IdentityAgent=none"
+
+
 def operator_args(profile, ip, source=None):
     """Build the pinned SSH command without changing the active CLI profile."""
     address = ipaddress.IPv4Address(ip)
@@ -147,7 +154,7 @@ def operator_args(profile, ip, source=None):
     args = ["ssh", "-F", "/dev/null", "-p", "2222", "-i", str(profile / 'client')]
     for setting in ("HostKeyAlias=" + ALIAS, "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
                     "GlobalKnownHostsFile=/dev/null", "UserKnownHostsFile=" + str(profile / 'known_hosts'),
-                    "HostKeyAlgorithms=ssh-ed25519", "IdentitiesOnly=yes", "IdentityAgent=none",
+                    "HostKeyAlgorithms=ssh-ed25519", "IdentitiesOnly=yes", paired_agent(),
                     "PreferredAuthentications=publickey", "PasswordAuthentication=no",
                     "KbdInteractiveAuthentication=no", "ClearAllForwardings=yes", "ForwardAgent=no",
                     "ForwardX11=no", "ConnectTimeout=5", "ServerAliveInterval=15", "ServerAliveCountMax=2"):

@@ -123,6 +123,7 @@ owned() {
         [ "$(busybox awk '{print $2}' "$1/head.pub")" = "$(cat /run/paired-head)" ]
 }
 validate() {
+    [ -d "$1" ] && [ ! -L "$1" ] || exit 1
     for file in manager enter host head.pub body.key body.crt head.crt; do
         [ -f "$1/$file" ] && [ ! -L "$1/$file" ] && [ -s "$1/$file" ] || exit 1
     done
@@ -247,7 +248,7 @@ case "$1" in
         owned "$kit" || { stop; resume; exit 1; }
         if [ "$1" = server-on ]; then
             case "$2" in ''|*[!0-9.]*) exit 1;; esac
-            [ -f /run/wifi/managed ] && [ -s /srv/.network/profile ]
+            [ -f /run/wifi/managed ] && [ -s /srv/.network/profile ] || exit 1
             read -r owner ssid rest </srv/.network/profile
             printf '%s %s\n' "$2" "$ssid" >"$base/.new"
             busybox mv "$base/.new" "$base/enabled"

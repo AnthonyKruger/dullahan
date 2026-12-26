@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pack the RH3 boot pair and the separate encrypted-volume system payload."""
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -91,9 +92,17 @@ def make_system(admin=None):
     subprocess.run(['e2fsck','-fn',system],check=True)
 
 
+def storage_tools():
+    # Hash the same uncompressed tar stream used by all installer versions.
+    data = gzip.decompress((ROOT/'build/storage/ram-tools.tgz').read_bytes())
+    if hashlib.sha256(data).hexdigest() != '432cbbf09e57de50c8457f45a4b68f8462c29b7a6a68f4116a3882b69641a06c':
+        raise ValueError('Unexpected storage tools')
+    return tarfile.open(fileobj=io.BytesIO(data), mode='r:')
+
+
 def early(role):
     files = {e.name:e for e in entries('recovery-dev')}
-    with tarfile.open(ROOT/'build/storage/ram-tools.tgz') as tools:
+    with storage_tools() as tools:
         for member in tools:
             if not member.isfile() or not member.name.startswith(('bin/','etc/','lib/')) or '..' in Path(member.name).parts:
                 raise ValueError(member.name)
@@ -145,7 +154,10 @@ def build(stock,admin=None):
             files['bin/volume']=file('bin/volume',volume)
             if role=='recovery':
                 from build_recovery import install_menu
-                install_menu(files,ROOT/'build/v0.4.1/control')
+                control = (ROOT/'build/v0.4.1/control').read_bytes()
+                if hashlib.sha256(control).hexdigest() != 'd42e1b86e3428ddfc8a3f046160b1c86fb02e3b24d1201589e95b8ee67e8a164':
+                    raise ValueError('Unexpected recovery control')
+                install_menu(files, control)
             else:
                 # The normal root needs traversal by the unprivileged admin.
                 upper=files['bin/upper'].data.replace(b'mkdir /overlay/upper /overlay/work',

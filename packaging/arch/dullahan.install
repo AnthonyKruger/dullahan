@@ -5,6 +5,23 @@ post_install() {
         echo 'Leaving existing repository configuration untouched.'
         return
     fi
+    # Inspect the exact certificate set before changing system-wide trust.
+    local home records fingerprints
+    home=$(mktemp -d) || return 1
+    if ! records=$(gpg --no-options --homedir "$home" --batch --with-colons \
+            --show-keys /usr/share/keyrings/dullahan.gpg); then
+        rm -rf -- "$home"
+        return 1
+    fi
+    rm -rf -- "$home"
+    fingerprints=$(printf '%s\n' "$records" | awk -F: '
+        $1 == "pub" { primary=1; next }
+        $1 == "fpr" && primary { print $10; primary=0 }
+    ') || return 1
+    if [ "$fingerprints" != "$key" ]; then
+        echo 'Unexpected Dullahan release certificate. Leaving pacman trust unchanged.' >&2
+        return 1
+    fi
     if ! pacman-key --list-keys "$key" >/dev/null 2>&1; then
         pacman-key --add /usr/share/keyrings/dullahan.gpg || return 1
         install -Dm600 /dev/null /var/lib/dullahan-head/imported || return 1
@@ -13,7 +30,9 @@ post_install() {
         pacman-key --lsign-key "$key" || return 1
     fi
     if ! grep -Fxq 'Include = /etc/pacman.d/dullahan.conf' /etc/pacman.conf; then
-        printf '\nInclude = /etc/pacman.d/dullahan.conf\n' >>/etc/pacman.conf
+        # GNU sed replaces the file by rename. Preserve a symlink to the config.
+        test -s /etc/pacman.conf || return 1
+        sed --follow-symlinks -i '$aInclude = /etc/pacman.d/dullahan.conf' /etc/pacman.conf || return 1
     fi
 }
 
@@ -22,7 +41,7 @@ post_upgrade() {
 }
 
 pre_remove() {
-    sed -i '\|^Include = /etc/pacman\.d/dullahan\.conf$|d' /etc/pacman.conf
+    sed --follow-symlinks -i '\|^Include = /etc/pacman\.d/dullahan\.conf$|d' /etc/pacman.conf || return 1
     if test -f /var/lib/dullahan-head/imported; then
         pacman-key --delete FFE05A0A11D5962840FA7C28E921B307060917E0 || return 1
         rm /var/lib/dullahan-head/imported

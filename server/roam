@@ -32,14 +32,14 @@ move_head() {
     read -r old saved approved <"$base/enabled"
     read -r owner ssid rest </srv/.network/profile
     [ "$saved" = "$ssid" ] && [ "$owner" = "$(cat /run/paired-head)" ] || return 1
-    [ "$old" != "$1" ] || return 0
     local_ip=$(busybox ip -4 -o addr show dev wlan0 | busybox awk '{print $4}')
     [ "$2" = "${local_ip%/*}" ] || return 1
-    # A different subnet must not widen Debian access or block boot SSH.
-    same_lan "$approved" "$local_ip" "$1" || return 0
+    # A refusal must stop the caller before it persists the operator SSH rule.
+    same_lan "$approved" "$local_ip" "$1" || return 1
     if alive; then
         read -r prior allowed <"$runtime/address"
-        [ "$allowed" = "$old" ] && same_lan "$prior" "$local_ip" "$1" || return 0
+        [ "$allowed" = "$old" ] && same_lan "$prior" "$local_ip" "$1" || return 1
+        [ "$old" != "$1" ] || return 0
         remove_rule DULL_SERVICES -i wlan0 -s "$old/32" -p tcp --dport 2223 -j ACCEPT || return 1
         ensure_rule -A DULL_SERVICES -i wlan0 -s "$1/32" -p tcp --dport 2223 -j ACCEPT || return 1
         echo "$local_ip $1" >"$runtime/address"

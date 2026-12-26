@@ -129,6 +129,13 @@ class Parsers(unittest.TestCase):
         self.assertAlmostEqual(second["cpu"], 25.0)
         self.assertEqual(second["down"], "2.0 KiB/s")
 
+    def test_invalid_dashboard_totals(self):
+        good = DASHBOARD.format(busy=1, idle=2, rx=3)
+        for bad in (good.replace("2029188", "0"), good.replace("2040373248", "0"),
+                    good.replace("1744437248", "-1")):
+            with self.assertRaises(ValueError):
+                parse.dashboard(bad)
+
     def test_dashboard_rejects_a_short_reply(self):
         with self.assertRaises(KeyError):
             parse.dashboard("[uptime]\n1 1\n")
@@ -295,6 +302,30 @@ class Demo(unittest.TestCase):
 
 @unittest.skipUnless(console, "PySide6 is not installed")
 class Helpers(unittest.TestCase):
+    def test_bad_poll_then_good_poll(self):
+        from unittest.mock import Mock
+
+        good = DASHBOARD.format(busy=1, idle=2, rx=3)
+        client = Mock(address="192.168.1.10")
+        client.request.side_effect = [
+            {"output": good.replace("2040373248", "0")},
+            {"output": good.replace("98.42", "inf")},
+            {"output": good},
+        ]
+        head = console.Head([client])
+        replies = []
+        head.reply.connect(lambda host, tag, action, data: replies.append(data))
+        with patch.object(console.threading.Thread, "start"):
+            lane = head.lane(0, "read")
+            for _ in range(3):
+                head.submit(0, "dashboard", "", "poll")
+                lane.tasks.get_nowait()()
+        self.assertEqual([r["ok"] for r in replies], [False, False, True])
+        for reply in replies[:2]:
+            self.assertIsNone(reply["stats"])
+            self.assertTrue(reply["error"])
+        self.assertEqual(replies[-1]["stats"]["address"], client.address)
+
     def test_polling_reuses_workers_per_body_and_queue(self):
         head = console.Head([])
         with patch.object(console.threading.Thread, "start") as start:

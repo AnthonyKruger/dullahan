@@ -10,8 +10,9 @@ iface=$2
 head=$3
 [ "$(busybox id -u)" = 0 ]
 [ "$$" = 1 ]
-[ ! -L "$state" ] && [ "$(busybox stat -c %u:%a "$state")" = 0:700 ]
-[ ! -L "$state/root" ] && [ -f "$state/ready" ]
+[ ! -L "$state" ] && [ "$(busybox stat -c %u:%a "$state")" = 0:700 ] || exit 1
+[ ! -L "$state/root" ] && [ -f "$state/ready" ] || exit 1
+[ -d "$kit" ] && [ ! -L "$kit" ] || exit 1
 # The selected kit binds its credentials to the currently paired Head.
 [ "$(busybox awk '{print $2}' "$kit/head.pub")" = "$(cat /run/paired-head)" ]
 mkdir -p "$root"

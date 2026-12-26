@@ -51,7 +51,10 @@ def status(client):
             "Install a wireless-capable manager over paired USB first. "
             + result["error"]
         )
-    return json.loads(result["output"])
+    record = json.loads(result["output"])
+    if not isinstance(record, dict) or type(record.get("trial")) is not bool:
+        raise ValueError("Invalid manager trial status")
+    return record
 
 
 def digest(data):
@@ -109,6 +112,11 @@ def confirm(client, candidate):
                     "Unexpected running manager. Withholding confirmation."
                 )
             if not current["trial"]:
+                if not sent:
+                    raise ValueError(
+                        "Manager reports activation before Head confirmation. "
+                        "Verify the installed manager over paired USB."
+                    )
                 return
             if not sent:
                 health = client.request("dashboard", timeout=8)

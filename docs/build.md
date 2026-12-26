@@ -6,7 +6,7 @@ GNU binutils, OpenSSH, GnuPG and PySide6. Run from the repository root.
 ```sh
 PYTHONPATH=.:host:tests python3 -B -m unittest discover -s tests
 (cd server && go test -race ./...)
-server/build 0.28-1 build/body
+server/build 0.30-1 build/body
 sha256sum build/body/dullahan-body.deb
 ```
 
@@ -21,7 +21,7 @@ unprivileged user. The nFPM build tool is pinned in packaging/linux/artifacts.
 The Head embeds
 a public verification certificate. An operator must supply the reviewed
 binary public certificate at packaging/repositories/release.gpg locally.
-For v0.28-1, download the [public certificate](https://packages.dullahanlinux.com/releases/v0.28-1/dullahan-release.gpg)
+Use the existing v0.28-1 [public certificate](https://packages.dullahanlinux.com/releases/v0.28-1/dullahan-release.gpg)
 and save it under that filename. Run `packaging/check-keyring` before building.
 Never provide secret keys. The certificate is intentionally untracked.
 The package scripts reject a missing or mismatched digest.
@@ -71,3 +71,57 @@ integrity checks. They are not downloadable releases. The historical
 `host/server-lab` launcher depends on a separate VM harness and a local
 Debian root filesystem. Neither is included in this release.
 Use the tests above for a standalone checkout.
+
+## USB server installation
+
+A fresh install requires the exact Debian ARM64 archive identified by
+`docs/releases/debian-arm64.sha256`. The Head hashes the bytes as it
+packs them. A checksum beside the archive cannot override the installed
+pin. A fresh bootstrap may produce different bytes. Verify provenance
+independently before reviewing a pin change and rebuild both the Head
+and the boot image together.
+
+The v0.29 development boot image also checks the pin before unpacking
+Debian. It accepts only the updated Head's fixed USB bundle layout for
+install, update and adoption. Upgrade the Head first. Older boot images
+lack these Body checks. Manager updates alone cannot add them.
+
+To build this candidate, supply the v0.22 boot image under
+`output/v0.22/`, the Android boot image tools used by `build_image.py`
+and Zig with the ARM64 Linux musl target. Run `python3 build_v029.py`.
+The USB decoder tests also require a native C compiler (`cc`).
+
+For passphrase-protected operator or steward keys, load the key into a
+local SSH agent and set `DULLAHAN_USE_SSH_AGENT=1` when running the Head.
+Administration uses its separate key.
+
+## Checking changes
+
+After installing the prerequisites and populating the Go module cache,
+run `tests/check-source`. This runs Python discovery, two offscreen Qt
+checks, Go race tests and vet. It needs a native C compiler, ssh-agent
+and ssh-add. It disables Go downloads and uses disposable SSH identities.
+Review any skips against the available ARM64 and installer fixtures.
+
+For a manager signing key rotation, review the public certificate digest
+in `packaging/check-keyring` and the primary and exact signing subkey in
+`host/manager_package.py` together. Run the keyring check and test the new
+Head with a signed manager before switching signing keys. Supply the new
+Head first. Existing Heads will reject signatures by the new subkey.
+
+## USB retry accounting
+
+Build the v0.30 development candidate with `python3 build_v030.py` using
+the pinned v0.29 image under `output/v0.29/`. Both builders check the
+Android 14 r1 boot tools under `tools/aosp/` against the three hashes in
+`build_image.py`. The v0.29 reference build used Zig 0.13.0.
+
+On boot B, a malformed request, failed signature or incomplete payload
+does not consume a credential attempt. An early retry reports the time
+remaining. Wait with the Body powered on. Ordinary and recovery attempts
+are independent. A valid status request works during a cooldown. The
+candidate preserves the v0.6 recovery A image and its older retry policy.
+
+Background discovery cannot prompt for a passphrase. For a protected
+key, load the paired key and make the opt-in and SSH_AUTH_SOCK available
+in the process running the Head. Do not put a passphrase in a service file.

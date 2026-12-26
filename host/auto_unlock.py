@@ -13,6 +13,7 @@ import time
 
 import head_identity as head
 import ownership as cli
+from usb_gate import Gate
 
 
 def pin():
@@ -112,6 +113,10 @@ def boot(reader, writer, allowed=lambda: True, *, legacy_once=False):
     public = head.public().split()[1]
     wire = Cable(reader, writer)
     wire.send(b'\r')
+    # Retry only a lost blank wake, within the original handshake deadline.
+    # Even one byte of a greeting rules out sending another wake.
+    if not select.select([reader], [], [], Gate.WAKE_TIMEOUT)[0]:
+        wire.send(b'\r')
     modern = False
     for _ in range(8):
         line = wire.line()
@@ -215,11 +220,13 @@ def attachment(find_phone):
     return None
 
 
-def once(port, connect, allowed, *, legacy_once=False):
+def once(port, connect, allowed, gate, *, legacy_once=False):
     fd = connect(port, interactive=False)
     try:
+        gate.settle()
         os.set_blocking(fd, False)
         if not boot(fd, fd, allowed, legacy_once=legacy_once):
+            gate.completed()
             print('No locked v0.7 boot request.')
             return
         wire = Cable(fd, fd)
@@ -229,17 +236,18 @@ def once(port, connect, allowed, *, legacy_once=False):
             line = wire.line()
             if b'Verified system' in line:
                 verified = True
-            if line == b'DONE' and verified:
-                print('Paired Body unlocked. Verified system handoff requested.')
-                return
             if line in (b'DENIED', b'DONE'):
+                gate.completed()
+                if line == b'DONE' and verified:
+                    print('Paired Body unlocked. Verified system handoff requested.')
+                    return
                 break
         raise ValueError('Unlock sent, boot unconfirmed. Check usb status.')
     finally:
         os.close(fd)
 
 
-def watch(find_phone, connect):
+def watch(find_phone, connect, gate):
     previous = None
     while True:
         time.sleep(1)
@@ -260,16 +268,23 @@ def watch(find_phone, connect):
             def allowed():
                 return desktop() and attachment(find_phone) == device and cli.select() == public
 
-            once(device[0], connect, allowed)
+            once(device[0], connect, allowed, gate)
         except (OSError, ValueError, sp.SubprocessError, SystemExit) as error:
-            print('Automatic unlock stopped:', type(error).__name__, flush=True)
+            # Do not log the command, profile path, helper output or challenge.
+            if (isinstance(error, (sp.CalledProcessError, sp.TimeoutExpired))
+                    and isinstance(error.cmd, list) and error.cmd[:1] == ['ssh-keygen']):
+                print('Automatic unlock stopped. Head signing failed. For a protected key, '
+                      'check ssh-add and the watcher session’s SSH_AUTH_SOCK before reconnecting.',
+                      flush=True)
+            else:
+                print('Automatic unlock stopped:', type(error).__name__, flush=True)
 
 
 def command(action, find_phone, connect, send, wait):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if action == 'watch':
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        return watch(find_phone, connect)
+        return watch(find_phone, connect, wait)
     if action not in ('pair', 'boot', 'status', 'rollback'):
         raise ValueError('Use auto pair, auto boot, auto rollback, auto status or auto watch.')
     cli.select()
@@ -288,7 +303,7 @@ def command(action, find_phone, connect, send, wait):
             print('Legacy boot signs the clock before checking the Body pin. Use only a verified v0.10 image and trusted USB.')
             if input('Allow one legacy boot, keeping D11 required for the watcher? [y/N] ').lower() != 'y':
                 raise ValueError('Cancelled')
-        return once(find_phone(), connect, desktop, legacy_once=(action == 'rollback'))
+        return once(find_phone(), connect, desktop, wait, legacy_once=(action == 'rollback'))
     cli.private_terminal()
     if os.path.lexists(head.PROFILE / 'boot.sha256'):
         raise ValueError('A boot certificate is already pinned.')

@@ -7,9 +7,9 @@ from pathlib import Path
 import recovery
 import serverctl
 import wireless
+from manager_package import PRIMARY
 
 ROOT = Path(__file__).resolve().parents[1]
-PRIMARY = "FFE05A0A11D5962840FA7C28E921B307060917E0"
 
 
 def local(value):

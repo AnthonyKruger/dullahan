@@ -1,5 +1,5 @@
 pkgname=dullahan-head
-pkgver=0.28
+pkgver=0.30
 pkgrel=1
 pkgdesc='Dullahan desktop console and paired Body management tools with signed pacman updates (system-wide trust)'
 arch=('x86_64')

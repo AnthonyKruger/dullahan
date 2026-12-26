@@ -44,6 +44,8 @@ def dashboard(text, previous=None, now=0.0):
     total = memory["MemTotal"]
     used = total - memory["MemAvailable"]
     disk, free = map(int, sections["disk"].split())
+    if total <= 0 or not 0 <= used <= total or disk <= 0 or not 0 <= free <= disk:
+        raise ValueError("Invalid memory or disk totals in dashboard reply.")
     ticks = [int(n) for n in sections["stat"].split()[1:9]]
     busy, idle = sum(ticks), sum(ticks[3:5])
     received = sent = 0

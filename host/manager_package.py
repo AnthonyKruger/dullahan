@@ -11,6 +11,11 @@ import tempfile
 import zlib
 from pathlib import Path
 
+# Rotate together with the reviewed Head keyring. Publication approval
+# and signing a manager package have distinct authorities.
+PRIMARY = "FFE05A0A11D5962840FA7C28E921B307060917E0"
+RELEASE_SIGNER = "A8BB0DB1F1C77E2A24B83D0EEEF7F2A83C2DCA66"
+
 NAME = "dullahan-body"
 LEGACY_NAME = "dullahan-body-manager"
 FILENAME = NAME + ".deb"
@@ -92,7 +97,9 @@ def tar_payload(blob, expected, limit, directories=()):
             if (
                 member.name not in expected
                 or member.name in found
-                or not member.isfile()
+                or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                or member.issparse()
+                or not 0 < member.size <= limit
                 or member.uid
                 or member.gid
                 or member.mode != expected[member.name]
@@ -100,7 +107,7 @@ def tar_payload(blob, expected, limit, directories=()):
             ):
                 raise ValueError("Unexpected file in manager package")
             with tar.extractfile(member) as stream:
-                found[member.name] = stream.read()
+                found[member.name] = stream.read(member.size)
     if found.keys() != expected.keys() or not all(found.values()):
         raise ValueError("Incomplete manager package")
     return found
@@ -210,7 +217,8 @@ def verify_release(path, blob, keyring, fingerprint):
     with tempfile.TemporaryDirectory(prefix="dullahan-release-") as tmp:
         snapshot = Path(tmp) / FILENAME
         snapshot.write_bytes(blob)
-        verify_signature(snapshot, signature, keyring, fingerprint)
+        signer = RELEASE_SIGNER if (fingerprint or "").upper() == PRIMARY else None
+        verify_signature(snapshot, signature, keyring, fingerprint, required_signer=signer)
 
 
 def read(path, *, release_keyring=None, release_fingerprint=None):

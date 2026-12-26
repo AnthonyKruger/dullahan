@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -153,6 +154,35 @@ func (h *webHost) stop() {
 	}
 }
 
+// Give the dashboard group execute access to a separate, root-owned copy.
+// The live manager and its private directory keep their original modes.
+func stageWebWorker(source, worker string, gid int) (err error) {
+	src, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(worker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := dst.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			os.Remove(worker)
+		}
+	}()
+	if _, err = io.Copy(dst, src); err != nil {
+		return err
+	}
+	if err = dst.Chown(-1, gid); err != nil {
+		return err
+	}
+	return dst.Chmod(0510)
+}
+
 func (m *manager) launchWeb(cfg webConfig) error {
 	cfg.Interface = m.iface
 	acct, err := user.Lookup("dullahan-web")
@@ -188,22 +218,14 @@ func (m *manager) launchWeb(cfg webConfig) error {
 	}
 	defer fd.Close()
 	const worker = "/run/dullahan-web"
-	// The binary lives under a mode-0700 directory. Only expose its
-	// executable inode to the unprivileged child, never the key directory.
+	// Clear a stale copy left by an interrupted launch.
 	if err = os.Remove(worker); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	executable, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if err = os.Link(executable, worker); err != nil {
+	if err = stageWebWorker("/proc/self/exe", worker, int(gid)); err != nil {
 		return err
 	}
 	defer os.Remove(worker)
-	if err = os.Chmod(worker, 0755); err != nil {
-		return err
-	}
 	cmd := exec.Command(worker, "--web")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL, Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}}
 	cmd.ExtraFiles = []*os.File{fd}
@@ -226,6 +248,7 @@ func (m *manager) launchWeb(cfg webConfig) error {
 		return err
 	}
 	ack.Close()
+	os.Remove(worker) // exec has completed; the deferred removal retries on error.
 	enc := json.NewEncoder(pipe)
 
 	if err = enc.Encode(cfg); err == nil {

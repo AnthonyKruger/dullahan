@@ -357,10 +357,18 @@ def main():
             parser.error("Use server profiles without additional options")
         import wireless
         return wireless.show_profiles()
-    if (args.release_tag and (PROJECT / ".packaged").is_file()
-            and not args.release_keyring and not args.release_fingerprint):
+    packaged = (PROJECT / ".packaged").is_file()
+    if packaged and (args.release_tag is not None or args.manager_package is not None):
+        from maintenance import PRIMARY
+
+        keyring, fingerprint = args.release_keyring, args.release_fingerprint
         args.release_keyring = Path("/usr/share/keyrings/dullahan.gpg")
-        args.release_fingerprint = "FFE05A0A11D5962840FA7C28E921B307060917E0"
+        args.release_fingerprint = PRIMARY
+        if ((keyring is not None and keyring != args.release_keyring)
+                or (fingerprint is not None and fingerprint.upper() != args.release_fingerprint)):
+            parser.error("Packaged Heads use only the installed Dullahan release key")
+        if args.allow_unsigned_manager:
+            parser.error("Packaged Heads require a signed manager package")
     if args.release_tag is not None or args.wireless or (mode == "server" and args.target == "update-status"):
         if (mode != "server" or args.target not in ("update", "update-status") or args.value
                 or args.create or args.artifact_root or args.image or args.allow_unsigned_manager):
@@ -389,12 +397,11 @@ def main():
         parser.error("Release verification and unsigned opt-in require --manager-package")
     if args.manager_package is not None and (bool(args.release_keyring) == args.allow_unsigned_manager):
         parser.error("Select a trusted release keyring and fingerprint, or use --allow-unsigned-manager for a local build")
-    packaged = (PROJECT / ".packaged").is_file()
     if packaged and args.artifact_root is None:
         if mode in ("setup", "setup-check") or mode == "server" and args.target == "install":
             parser.error("Use --artifact-root with the checkout containing the Body installation artifacts")
         if mode == "server" and args.target in ("update", "adopt") and args.manager_package is None:
-            parser.error("Use --manager-package to select the Body package, or --artifact-root to use a checkout build")
+            parser.error("Use --manager-package to select the Body package, signed by the Dullahan release key")
     if packaged and mode == "server" and args.target in ("install", "update", "adopt"):
         if args.allow_unsigned_manager or args.manager_package is None:
             parser.error("Packaged Heads require a signed manager package for USB changes")

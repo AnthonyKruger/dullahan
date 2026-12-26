@@ -8,6 +8,9 @@ import (
 )
 
 func TestRejectUpdateBeforeStaging(t *testing.T) {
+	original := managerVersion
+	defer func() { managerVersion = original }()
+	managerVersion = "0.23-1"
 	current := release{Version: managerVersion, Base: hash([]byte("base")), Enter: hash([]byte("enter"))}
 	raw, _ := json.Marshal(current)
 	t.Setenv("DULLAHAN_RELEASE", string(raw))
@@ -32,5 +35,17 @@ func TestRejectUpdateBeforeStaging(t *testing.T) {
 	}
 	if _, err := updateAction(request{Action: "update-confirm", Name: candidate.ID}); err == nil {
 		t.Fatal("confirmed outside a trial")
+	}
+}
+
+func TestDevelopmentManagerRejectsWirelessUpdate(t *testing.T) {
+	original := managerVersion
+	defer func() { managerVersion = original }()
+	managerVersion = "development"
+	t.Setenv("DULLAHAN_RELEASE", `{"version":"development"}`)
+	m := &manager{}
+	input := strings.NewReader("ignored")
+	if err := m.receiveUpdate(input); err == nil || !strings.Contains(err.Error(), "numbered") || input.Len() != 7 {
+		t.Fatalf("expected refusal before reading payload: %v", err)
 	}
 }

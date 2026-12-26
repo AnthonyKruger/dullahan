@@ -1,6 +1,7 @@
 """Head transport tests with disposable profiles and no external network."""
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -74,6 +75,21 @@ class Recovery(unittest.TestCase):
             management.admin_public(self.profile)
         self.assertFalse(key.exists())
         self.assertEqual((self.profile / "admin.pub").read_bytes(), saved)
+
+    def test_agent_opt_in_is_limited_to_the_paired_identity(self):
+        with patch.dict(os.environ, SSH_AUTH_SOCK="/tmp/fixture", DULLAHAN_USE_SSH_AGENT="0"):
+            self.assertIn("IdentityAgent=none", self.client.shell())
+            os.environ["DULLAHAN_USE_SSH_AGENT"] = "1"
+            operator = serverctl.head_identity.operator_args(self.profile, "192.168.0.6")
+            for args in (operator, self.client.shell(), self.client.shell(sftp=True)):
+                self.assertIn("IdentityAgent=SSH_AUTH_SOCK", args)
+                self.assertIn("IdentitiesOnly=yes", args)
+                self.assertIn("ForwardAgent=no", args)
+                self.assertIn("StrictHostKeyChecking=yes", args)
+            for args in (self.client.ssh_args("admin"), self.client.admin_terminal()):
+                self.assertIn("IdentityAgent=none", args)
+            del os.environ["SSH_AUTH_SOCK"]
+            self.assertIn("IdentityAgent=none", self.client.shell())
 
     def test_separate_keys_no_certificate(self):
         self.assertNotIn(

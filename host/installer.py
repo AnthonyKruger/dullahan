@@ -87,15 +87,16 @@ def install(fd, root, command, upload, send, wait, check_only, version="v0.4.2")
     try:
         if check_only:
             return
-        if version == "v0.6":
-            import ownership
-            fields = ownership.answers()
-        else:
+        if version != "v0.6":
             fields = answers()
         print('This destroys Android userdata on RH3 partition 50. It does not flash boot images.')
         if input(f'Type {CONFIRM} to continue: ') != CONFIRM:
             print('Cancelled.')
             return
+        if version == "v0.6":
+            # Enrollment persists a pending profile, so confirm before creating it.
+            import ownership
+            fields = ownership.answers()
         proceed = True
     finally:
         command(fd, cleanup if not proceed else f'cd {stage} && busybox rmdir jail')

@@ -107,7 +107,12 @@ class Lane:
 
     def run(self):
         while True:
-            self.tasks.get()()
+            task = self.tasks.get()
+            try:
+                task()
+            except Exception as error:
+                # Keep the queue alive without logging reply data or credentials.
+                print(f"Console worker failed ({type(error).__name__})", file=sys.stderr)
 
 
 class Head(QObject):
@@ -176,7 +181,6 @@ class Head(QObject):
                 if result.get("error"):
                     payload["error"] = brief(result["error"], text)
                 else:
-                    payload["ok"] = True
                     if action == "dashboard":
                         payload["stats"], self.samples[host] = parse.dashboard(
                             text, self.samples.get(host), time.monotonic()
@@ -188,13 +192,14 @@ class Head(QObject):
                             )
                     else:
                         payload["rows"] = parse.rows(action, text)
+                    payload["ok"] = True
             except (OSError, http.client.HTTPException) as error:
                 payload["offline"] = True
                 payload["error"] = explain(
                     error, getattr(client, "address", ""), not read
                 )
                 self.samples.pop(host, None)
-            except (ValueError, KeyError, IndexError, TypeError) as error:
+            except (ValueError, KeyError, IndexError, TypeError, ArithmeticError, AttributeError) as error:
                 payload["error"] = str(error) or "Unreadable reply from the server."
             finally:
                 with self.lock:

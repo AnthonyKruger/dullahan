@@ -90,6 +90,18 @@ class Wireless(unittest.TestCase):
                 )
             )
 
+    def test_unsolicited_activation_never_reports_success(self):
+        client = Mock()
+        with patch("wireless.time.sleep"):
+            for trial in (False, None, 0, "false"):
+                client.request.return_value = {
+                    "output": json.dumps({"id": "x", "trial": trial})
+                }
+                with self.assertRaises(ValueError):
+                    wireless.confirm(client, {"id": "x"})
+        self.assertTrue(all(call.args[0] == "update-status"
+                            for call in client.request.call_args_list))
+
     def test_lost_confirmation_ack_does_not_replay(self):
         client = Mock()
         client.request.side_effect = [

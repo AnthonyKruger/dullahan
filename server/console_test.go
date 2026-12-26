@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -130,5 +131,33 @@ func TestFailedRestoreDoesNotOfferSetup(t *testing.T) {
 		if output != "" || err == nil || !strings.Contains(err.Error(), "web-disable") {
 			t.Fatalf("failed restore accepted %s: %q %v", action, output, err)
 		}
+	}
+}
+
+func TestWebWorkerSeparateExecutable(t *testing.T) {
+	dir := t.TempDir()
+	manager, worker := dir+"/manager", dir+"/worker"
+	if err := os.WriteFile(manager, []byte("binary"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageWebWorker(manager, worker, os.Getgid()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) || before.Mode().Perm() != 0700 || after.Mode().Perm() != 0510 {
+		t.Fatalf("unexpected executable permissions: %v %v", before, after)
+	}
+	if data, err := os.ReadFile(worker); err != nil || string(data) != "binary" {
+		t.Fatal("worker copy mismatch", err)
+	}
+	if err := stageWebWorker(manager, worker, os.Getgid()); !os.IsExist(err) {
+		t.Fatal("replaced existing worker", err)
 	}
 }

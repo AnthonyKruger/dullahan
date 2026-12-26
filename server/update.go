@@ -105,8 +105,7 @@ func selectManager() error {
 			selected = base
 			trial = false
 		} else {
-			// The web worker needs a hard link on the same tmpfs. Remove any
-			// previous live file before copying to keep peak /run usage bounded.
+			// Remove the previous live file before copying to bound /run usage.
 			if err = os.Remove(liveFile); err != nil && !os.IsNotExist(err) {
 				return err
 			}
@@ -213,6 +212,9 @@ func (m *manager) receiveUpdate(in io.Reader) error {
 	}
 	if trial {
 		return errors.New("trial already running")
+	}
+	if !releasePattern.MatchString(current.Version) {
+		return errors.New("wireless updates require a numbered manager release; install one over USB")
 	}
 	data, err := io.ReadAll(io.LimitReader(in, maxManager+1025))
 	if err != nil {

@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import discovery
+import head_identity
 import management
 import saved_wifi
 
@@ -116,6 +117,8 @@ class Client:
                 self.next_discovery = time.monotonic() + 30
                 try:
                     address, source = discovery.locate(True, owner)
+                except discovery.SigningError as exc:
+                    raise ConnectionError(str(exc)) from exc
                 except (ValueError, OSError, subprocess.SubprocessError) as exc:
                     raise ConnectionError(
                         "No signed discovery reply. Check the LAN or use paired USB."
@@ -159,7 +162,7 @@ class Client:
         ]
         args += [
             "-o",
-            "IdentityAgent=none",
+            head_identity.paired_agent() if role == "steward" else "IdentityAgent=none",
             "-o",
             "BatchMode=yes",
             "-o",

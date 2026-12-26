@@ -20,6 +20,18 @@ ONLINE = b'BODY test-public\nONLINE 192.168.1.43\n'
 
 
 class SavedWiFi(unittest.TestCase):
+    def test_temporary_password_syntax(self):
+        text = (Path(__file__).resolve().parents[1] / "wifi/wifi").read_text()
+        start = text.index('    case "$pass"')
+        end = text.index('    unset pass', start)
+        script = 'set -efu; IFS= read -r pass\n' + text[start:end]
+        for password, expected in [('pass"word', 0), ('password' + chr(92), 0),
+                                   ('pass#word', 0), ('pass"word#rest', 2)]:
+            result = sp.run(["sh", "-c", script], input=password + "\n",
+                            text=True, capture_output=True)
+            self.assertEqual(result.returncode, expected)
+            self.assertNotIn(password, result.stdout + result.stderr)
+
     def test_scan(self):
         self.assertEqual(wifi.networks(SCAN)[b'1'][1], b'Network Test')
         self.assertEqual(wifi.networks(b' 3  -42 dBm    cafe  \n')[b'3'][1], b'  cafe  ')

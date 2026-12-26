@@ -28,6 +28,7 @@ def main():
     parser.add_argument("--port", default="1-9")
     parser.add_argument("--check", action="store_true", help="Verify local bundle only")
     args = parser.parse_args()
+    project = Path(__file__).resolve().parents[1]
     image = args.archive.read_bytes()
     digest = hashlib.sha256(image).hexdigest()
     if digest != (project / 'wifi/rh3-ram.sha256').read_text().strip():

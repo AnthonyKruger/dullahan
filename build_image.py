@@ -3,11 +3,12 @@
 
 from argparse import ArgumentParser
 from dataclasses import dataclass
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from pathlib import Path
 from shlex import split
 import csv
 import tarfile
+import tempfile
 import gzip
 import json
 import shutil
@@ -23,6 +24,7 @@ EXPECTED_STOCK = {
     "boot_a.img": "d43df845e65b680f7bceaa677b66f4c7e5c39d3dd90099c2a9016b20081a4623",
     "dtbo_a.img": "0612f0b6e635f4715fda1b1a26435ad2275ef54b68fa15e4280654d1b893142a",
 }
+BUSYBOX_SHA256 = "61781806ad3650b0b9d2b3fc6971e2bffdca967af1a95375abd0578bafff14fb"
 BUSYBOX = ROOT / "tools/debian/root/bin/busybox"
 SOURCE = ROOT / "source"
 BOOT_FILENAME = "Armor8Pro-RH3-V3.05-headless-usb-boot.img"
@@ -66,6 +68,8 @@ def services(metrics):
 
 def base_entries(managed=None, metrics=False):
     binary = BUSYBOX.read_bytes()
+    if sha256(binary).hexdigest() != BUSYBOX_SHA256:
+        raise ValueError("Unexpected BusyBox binary")
     validate_static_arm64(binary)
     folders = {
         ".": 0o755, "bin": 0o755, "config": 0o755, "dev": 0o755,
@@ -163,8 +167,28 @@ def write_ramdisk(entries, path):
     path.write_bytes(gzip.compress(serialize_newc(entries), compresslevel=9, mtime=0))
 
 
+# Android 14 r1. Never import modules or bytecode from the input tree.
+AOSP_TOOLS = {
+    "unpack_bootimg.py": "a9d260978a63bd06a24b6347e7dee8a28ff96639793caea15dff6aa491316308",
+    "mkbootimg.py": "37d84b3d162e0bc62e36c1f4e1c63c85ea0caa9f29be023eb2f8efe006ad948c",
+    "gki/generate_gki_certificate.py": "6ee0b2e3c3323ae8fccf326bf9a526451eac977005efabf7d129b3063bcfb945",
+}
+
+
 def run_aosp(name, *args, **kwargs):
-    return subprocess.run([sys.executable, str(AOSP / name), *map(str, args)], check=True, **kwargs)
+    if name not in ("unpack_bootimg.py", "mkbootimg.py"):
+        raise ValueError("Unknown boot image tool")
+    with tempfile.TemporaryDirectory() as folder:
+        for path, expected in AOSP_TOOLS.items():
+            target = Path(folder) / path
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes((AOSP / path).read_bytes())
+            if digest(target) != expected:
+                raise ValueError("Unexpected Android boot image tool: " + path)
+        return subprocess.run(
+            [sys.executable, "-E", "-S", "-B", str(Path(folder) / name), *map(str, args)],
+            check=True, **kwargs,
+        )
 
 
 def recovery_entries(entries):
@@ -295,7 +319,7 @@ def main():
         "stock_unsigned_prefix_round_trip_bytes": len(reference_bytes),
         "stock_kernel_sha256": digest(stock / "kernel"),
         "stock_dtb_table_sha256": digest(stock / "dtb"),
-        "busybox_arm64_sha256": digest(BUSYBOX),
+        "busybox_arm64_sha256": BUSYBOX_SHA256,
         "partition_capacity_bytes": stock_image.stat().st_size,
         "artifacts": {
             path.name: {"bytes": path.stat().st_size, "sha256": digest(path)}

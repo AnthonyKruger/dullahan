@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPackageInput(t *testing.T) {
@@ -36,5 +37,15 @@ func TestRollingLog(t *testing.T) {
 	}
 	if l.size != 1024*1024 {
 		t.Fatal("rotation failed")
+	}
+}
+
+func TestTimedCommandStopsSlowHelper(t *testing.T) {
+	start := time.Now()
+	if _, err := timedCommand(100*time.Millisecond, "sleep", "6"); err == nil || time.Since(start) > 3*time.Second {
+		t.Fatalf("slow helper not stopped: %v", err)
+	}
+	if out, err := readCommand("printf", "done"); err != nil || out != "done" {
+		t.Fatalf("subsequent read failed: %s %v", out, err)
 	}
 }

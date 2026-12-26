@@ -9,7 +9,8 @@ from build_image import digest, write_ramdisk, run_aosp, validate_static_arm64
 
 def install_menu(files,control):
     src=ROOT/'recovery'
-    for name,path in [('bin/control',control),('bin/confirm',src/'confirm'),('bin/usb-shell',src/'menu')]:
+    files['bin/control'] = file('bin/control', control)
+    for name,path in [('bin/confirm',src/'confirm'),('bin/usb-shell',src/'menu')]:
         files[name]=file(name,path.read_bytes())
     init=files['init'].data.decode()
     marker='notice "USB shell waiting on $tty_name"'
@@ -44,7 +45,7 @@ def build(stock,zig):
     if digest(work/'base.gz')!=digest(ROOT/'build/v0.4/recovery/ramdisk'):
         raise ValueError('Recovery base drift')
     validate_static_arm64((work/'control').read_bytes())
-    install_menu(files,work/'control')
+    install_menu(files,(work/'control').read_bytes())
     archive=work/'recovery.gz'
     write_ramdisk(list(files.values()),archive)
     original=stock/'boot_a.img'

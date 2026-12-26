@@ -12,3 +12,31 @@ echo "5b746c61c8425baf48a305459d599cc4a336827471458e1904301995cdb27fa2  $key" | 
     echo "Unexpected public verification keyring." >&2
     exit 1
 }
+
+# Catch an incomplete rotation before packaging a Head that rejects updates.
+python3 -I -B - "$key" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path("host").resolve()))
+from manager_package import PRIMARY, RELEASE_SIGNER
+
+with tempfile.TemporaryDirectory() as home:
+    listing = subprocess.check_output([
+        "gpg", "--no-options", "--batch", "--homedir", home, "--with-colons",
+        "--show-keys", sys.argv[1]
+    ]).decode()
+keys = []
+for line in listing.splitlines():
+    row = line.split(":")
+    if row[0] in ("pub", "sub"):
+        role, capabilities = row[0], row[11]
+    elif row[0] == "fpr":
+        keys.append((role, row[9], capabilities))
+if ([fp for kind, fp, _ in keys if kind == "pub"] != [PRIMARY]
+        or not any(kind == "sub" and fp == RELEASE_SIGNER and "s" in caps
+                   for kind, fp, caps in keys)):
+    raise SystemExit("Head release certificate and signing subkey pins disagree")
+PY

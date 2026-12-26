@@ -1,6 +1,9 @@
 """Exercise pairing, packaging and Head UI parsing without a physical handset."""
 
+import contextlib
 import hashlib
+import io
+import runpy
 import os
 import subprocess
 import sys
@@ -13,6 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "host"))
 import head_identity as head
+import maintenance
 import manager_package
 import server_usb
 import serverctl
@@ -21,7 +25,97 @@ import usb_gate
 ARM64_HEADER = b"\x7fELF\x02\x01\x01" + bytes(11) + b"\xb7\x00" + bytes(44)
 
 
+class PackagedTrust(unittest.TestCase):
+    def test_packaged_usb_and_wireless_use_installed_key(self):
+        main = runpy.run_path(str(ROOT / "host/dullahan"))["main"]
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch.dict(main.__globals__, PROJECT=Path(work)),
+            patch.object(sys, "path", sys.path.copy()),
+        ):
+            (Path(work) / ".packaged").touch()
+            for options in (["--manager-package", "body.deb"],
+                            ["--wireless", "--manager-package", "body.deb"],
+                            ["--release-tag", "v0.28-1"]):
+                command = ["dullahan", "server", "update", *options]
+                for override in (["--release-keyring", "/tmp/other.gpg"],
+                                 ["--release-fingerprint", "A" * 40],
+                                 ["--allow-unsigned-manager"]):
+                    with patch.object(sys, "argv", command + override), contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as rejected:
+                            main()
+                        self.assertEqual(rejected.exception.code, 2)
+                with patch.object(sys, "argv", command), patch("server_usb.command") as usb, patch("wireless.command") as wifi:
+                    main()
+                    if options[0] == "--manager-package":
+                        args = usb.call_args.kwargs
+                    else:
+                        args = vars(wifi.call_args.args[0])
+                    self.assertEqual(args["release_keyring"], Path("/usr/share/keyrings/dullahan.gpg"))
+                    self.assertEqual(args["release_fingerprint"], maintenance.PRIMARY)
+
+
+class ServerGuards(unittest.TestCase):
+    def test_kit_symlink_rejected(self):
+        control = (ROOT / "server/control").read_text()
+        validate = "validate() {" + control.split("validate() {")[1].split("\n}")[0] + "\n}"
+        with tempfile.TemporaryDirectory() as work:
+            kit = Path(work) / "kit"
+            kit.mkdir()
+            for name in ("manager", "enter", "host", "head.pub", "body.key", "body.crt", "head.crt"):
+                (kit / name).write_text("fixture")
+            (Path(work) / "link").symlink_to(kit)
+            script = "owned() { :; }; busybox() { :; }\n" + validate + '\nvalidate "$1"'
+            for name, expected in (("kit", 0), ("link", 1)):
+                result = subprocess.run(["sh", "-ec", script, "test", name], cwd=work)
+                self.assertEqual(result.returncode, expected)
+
+    def test_move_rechecks_subnet_before_accepting_head(self):
+        roam = (ROOT / "server/roam").read_text().replace("/srv/.network/profile", "profile")
+        roam = roam.replace("/run/paired-head", "paired-head")
+        script = roam + """
+base=. kit=. runtime=.
+select_kit() { :; }
+owned() { :; }
+alive() { return 0; }
+busybox() {
+    if [ "$1" = ip ]; then echo "1 wlan0 inet 10.0.0.5/24"; else "$@"; fi
+}
+move_head "$1" 10.0.0.5
+"""
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder / "profile").write_text("owner ssid rest\n")
+            (folder / "paired-head").write_text("owner\n")
+            (folder / "admin.pub").write_text("fixture")
+            for approved, previous, head, expected in (
+                ("10.0.0.4", "10.0.0.4", "10.0.0.7", 0),
+                ("10.0.1.4", "10.0.0.4", "10.0.0.7", 1),
+                ("10.0.1.4", "10.0.0.4", "10.0.0.8", 1),
+                ("10.0.0.4", "10.0.1.4", "10.0.0.8", 1),
+            ):
+                saved = f"10.0.0.7 ssid {approved}/24\n"
+                (folder / "enabled").write_text(saved)
+                (folder / "address").write_text(f"{previous}/24 10.0.0.7\n")
+                result = subprocess.run(["sh", "-ec", script, "test", head], cwd=work)
+                self.assertEqual(result.returncode, expected)
+                self.assertEqual((folder / "enabled").read_text(), saved)
+
+
 class Pairing(unittest.TestCase):
+    def test_sparse_payload_rejected_before_extraction(self):
+        with tempfile.TemporaryDirectory() as work:
+            with (Path(work) / "manager").open("wb") as member:
+                member.truncate(1024 * 1024)
+            (Path(work) / "manager").chmod(0o644)
+            blob = subprocess.check_output(
+                ["tar", "--format=gnu", "--sparse", "-czf", "-", "manager"], cwd=work
+            )
+            with patch.object(tarfile.TarFile, "extractfile") as extract:
+                with self.assertRaisesRegex(ValueError, "Unexpected file"):
+                    manager_package.tar_payload(blob, {"manager": 0o644}, 2**21)
+                extract.assert_not_called()
+
     def test_old_body_package_is_still_readable(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / (manager_package.LEGACY_NAME + ".deb")
@@ -82,6 +176,23 @@ class Pairing(unittest.TestCase):
                     (project / "old/admin.pub").read_bytes(),
                 )
 
+    def test_only_legacy_certificate_profiles_accept_unbound_status(self):
+        with tempfile.TemporaryDirectory() as folder:
+            profile = Path(folder)
+            (profile / "head.pub").write_bytes(b"head")
+            (profile / "head.crt").write_bytes(b"cert")
+            legacy = [b"body=v0.11"]
+            server_usb.check_pair(profile, b"head", legacy)
+            (profile / "admin.pub").write_bytes(b"admin")
+            modern = [b"body=v0.22", b"owner=paired", b"transport=ssh",
+                      b"client_sha256=" + server_usb.identity_id(profile).encode()]
+            server_usb.check_pair(profile, b"head", modern)
+            for bad in (legacy, legacy + modern, modern[:-1] + legacy,
+                        modern + [b"owner=previous"], modern + [b"client_sha256=wrong"],
+                        modern + [b"transport=tls"], modern[1:]):
+                with self.subTest(status=bad), self.assertRaises(ValueError):
+                    server_usb.check_pair(profile, b"head", bad)
+
     def test_adoption_reconciles_only_matching_pending_certificate(self):
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
@@ -108,6 +219,50 @@ class Pairing(unittest.TestCase):
                 self.assertEqual((profile / "admin.pub").read_bytes(), b"replacement")
                 with self.assertRaises(ValueError):
                     server_usb.finish_adoption(profile, status)
+
+    def test_rootfs_bundle_keeps_verified_descriptor(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            src = work / "debian.tar"
+            data = b"expected"
+            (work / "debian.sha256").write_text(hashlib.sha256(data).hexdigest())
+            src.write_bytes(data)
+            original = tarfile.TarFile.addfile
+
+            def swap(archive, member, stream=None):
+                if member.name == "debian.tar":
+                    src.rename(work / "original")
+                    src.write_bytes(b"changed")
+                return original(archive, member, stream)
+
+            with tarfile.open(work / "test.tar", "w") as archive:
+                with patch.object(tarfile.TarFile, "addfile", swap), patch.object(
+                    server_usb, "rootfs_digest", return_value=hashlib.sha256(data).hexdigest()
+                ):
+                    server_usb.add_debian(archive, work)
+            with tarfile.open(work / "test.tar") as archive:
+                self.assertEqual(archive.extractfile("debian.tar").read(), data)
+            src.unlink()
+            src.symlink_to("original")
+            with self.assertRaises(OSError):
+                server_usb.add_debian(None, work)
+
+    def test_replacing_debian_and_checksum_cannot_replace_trust(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            data = b"untrusted"
+            (work / "debian.tar").write_bytes(data)
+            checksum = hashlib.sha256(data).hexdigest() + "  debian.tar\n"
+            (work / "debian.sha256").write_text(checksum)
+            (work / "docs/releases").mkdir(parents=True)
+            (work / "docs/releases/debian-arm64.sha256").write_text(checksum)
+            with tarfile.open(work / "test.tar", "w") as archive:
+                with self.assertRaisesRegex(ValueError, "trusted Head"):
+                    server_usb.add_debian(archive, work)
+                (work / "bad-pin").write_text(checksum * 2)
+                with patch.object(server_usb, "ROOTFS_PIN", work / "bad-pin"):
+                    with self.assertRaisesRegex(ValueError, "Invalid Head"):
+                        server_usb.add_debian(archive, work)
 
     def test_bundle_binds_head_and_excludes_private_head_keys(self):
         with tempfile.TemporaryDirectory() as d:
@@ -142,7 +297,9 @@ class Pairing(unittest.TestCase):
             temp.mkdir()
             profile = project / "profile"
             initial = b'{"Pending":true}'
-            with patch.object(head, "PROFILE", project):
+            with patch.object(head, "PROFILE", project), patch.object(
+                server_usb, "rootfs_digest", return_value=hashlib.sha256(b"test").hexdigest()
+            ):
                 path, arg = server_usb.bundle(project, profile, "192.168.1.30", temp)
             count, digest = arg.split(",")
             data = path.read_bytes()
